@@ -1,9 +1,12 @@
 diff --git a/mesa-imported/codegen/meson.build b/mesa-imported/codegen/meson.build
-index 8a69c35..c07560d 100644
+index 8a69c35..a9b993e 100644
 --- a/mesa-imported/codegen/meson.build
 +++ b/mesa-imported/codegen/meson.build
-@@ -14,6 +14,7 @@ uam_files += files(
+@@ -12,8 +12,10 @@ uam_files += files(
+ 	'nv50_ir_lowering_gm107.cpp',
+ 	'nv50_ir_lowering_nv50.cpp',
  	'nv50_ir_lowering_nvc0.cpp',
++	'nv50_ir_o2n.cpp',
  	'nv50_ir_peephole.cpp',
  	'nv50_ir_print.cpp',
 +	'nv50_ir_sched_gm107.cpp',
@@ -11,18 +14,19 @@ index 8a69c35..c07560d 100644
  	'nv50_ir_ssa.cpp',
  	'nv50_ir_target.cpp',
 diff --git a/mesa-imported/codegen/nv50_ir.cpp b/mesa-imported/codegen/nv50_ir.cpp
-index a7adec0..f7f4a33 100644
+index a7adec0..d435a5e 100644
 --- a/mesa-imported/codegen/nv50_ir.cpp
 +++ b/mesa-imported/codegen/nv50_ir.cpp
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,8 @@
  
  #include "codegen/nv50_ir.h"
  #include "codegen/nv50_ir_target.h"
 +#include "codegen/nv50_ir_sched_gm107.h"
++#include "codegen/nv50_ir_o2n.h"
  #include "codegen/nv50_ir_driver.h"
  
  // fincs-edit: these are actually not needed
-@@ -59,7 +60,7 @@ Modifier Modifier::operator*(const Modifier m) const
+@@ -59,7 +61,7 @@ Modifier Modifier::operator*(const Modifier m) const
     return Modifier(a | c);
  }
  
@@ -31,7 +35,7 @@ index a7adec0..f7f4a33 100644
  {
     indirect[0] = -1;
     indirect[1] = -1;
-@@ -67,7 +68,7 @@ ValueRef::ValueRef(Value *v) : value(NULL), insn(NULL)
+@@ -67,7 +69,7 @@ ValueRef::ValueRef(Value *v) : value(NULL), insn(NULL)
     set(v);
  }
  
@@ -40,7 +44,21 @@ index a7adec0..f7f4a33 100644
  {
     set(ref);
     usedAsPtr = ref.usedAsPtr;
-@@ -1176,7 +1177,6 @@ void Program::releaseValue(Value *value)
+@@ -778,6 +780,13 @@ Instruction::clone(ClonePolicy<Function>& pol, Instruction *i) const
+    for (int s = 0; srcExists(s); ++s) {
+       i->setSrc(s, pol.get(getSrc(s)));
+       i->src(s).mod = src(s).mod;
++      /* Ounce2NX change: keep the indirect sources (the same source indices in
++       * the clone) and usedAsPtr. DeadCodeElim::checkSplitLoad clones a partly
++       * dead load; without them the second half of a 128-bit raw global load
++       * lost its 64-bit address and emitLDG crashed on getIndirect(0). */
++      i->src(s).indirect[0] = src(s).indirect[0];
++      i->src(s).indirect[1] = src(s).indirect[1];
++      i->src(s).usedAsPtr = src(s).usedAsPtr;
+    }
+ 
+    i->cc = cc;
+@@ -1176,7 +1185,6 @@ void Program::releaseValue(Value *value)
        mem_Symbol.release(value);
  }
  
@@ -48,7 +66,7 @@ index a7adec0..f7f4a33 100644
  } // namespace nv50_ir
  
  extern "C" {
-@@ -1207,8 +1207,79 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
+@@ -1207,8 +1215,85 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
     info->io.backFaceColor[0] = info->io.backFaceColor[1] = 0xff;
  }
  
@@ -112,6 +130,12 @@ index a7adec0..f7f4a33 100644
 +   O2nBuild best, next;
 +
 +   o2nBuild(best, in, 0);
++   // uam --o2n-fast: one build. The second differs in what PreRASched may
++   // use, and that pass does not run there.
++   if (in.optLevel >= nv50_ir::O2N_FAST_LEVEL) {
++      *info = best.info;
++      return best.ret;
++   }
 +   const int over = best.info.bin.maxGPR + 1 - best.sched.registers;
 +   if (best.ret < 0 || ((best.sched.spilled || over > 0) &&
 +                        best.sched.instructions <= SECOND_BUILD_MAX)) {
@@ -128,11 +152,13 @@ index a7adec0..f7f4a33 100644
  {
     int ret = 0;
  
-@@ -1272,10 +1343,17 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
+@@ -1272,10 +1357,19 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
     if (prog->dbgFlags & NV50_IR_DEBUG_BASIC)
        prog->print();
  
-+   {
++   // Ounce2NX change: uam --o2n-fast orders the code itself, when it is
++   // emitted (o2nSchedule).
++   if (info->optLevel < nv50_ir::O2N_FAST_LEVEL) {
 +      nv50_ir::PreRASched pass;
 +      pass.run(prog, false, false);
 +   }
@@ -146,7 +172,7 @@ index a7adec0..f7f4a33 100644
     prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_POST_RA);
  
     prog->optimizePostRA(info->optLevel);
-@@ -1288,6 +1366,13 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
+@@ -1288,6 +1382,13 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
  out:
     INFO_DBG(prog->dbgFlags, VERBOSE, "nv50_ir_generate_code: ret = %i\n", ret);
  
@@ -236,10 +262,18 @@ index 337aedc..582d260 100644
     void releaseValue(Value *);
  };
 diff --git a/mesa-imported/codegen/nv50_ir_driver.h b/mesa-imported/codegen/nv50_ir_driver.h
-index 79decf3..35d4413 100644
+index 79decf3..b200fa8 100644
 --- a/mesa-imported/codegen/nv50_ir_driver.h
 +++ b/mesa-imported/codegen/nv50_ir_driver.h
-@@ -101,6 +101,14 @@ struct nv50_ir_prog_info
+@@ -84,6 +84,7 @@ struct nv50_ir_prog_info
+    uint8_t optLevel; /* optimization level (0 to 3) */
+    uint8_t dbgFlags;
+    bool omitLineNum; /* only used for printing the prog when dbgFlags is set */
++   uint8_t o2nRegs; /* Ounce2NX change: registers uam --o2n-fast may use, at least */
+ 
+    struct {
+       int16_t maxGPR;     /* may be -1 if none used */
+@@ -101,6 +102,14 @@ struct nv50_ir_prog_info
        uint16_t numSyms;
     } bin;
  
@@ -255,18 +289,19 @@ index 79decf3..35d4413 100644
     struct nv50_ir_varying in[PIPE_MAX_SHADER_INPUTS];
     struct nv50_ir_varying out[PIPE_MAX_SHADER_OUTPUTS];
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-index 04717c8..90b2043 100644
+index 04717c8..9f45d99 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 +++ b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,8 @@
   */
  
  #include "codegen/nv50_ir_target_gm107.h"
 +#include "codegen/nv50_ir_sched_gm107.h"
++#include "codegen/nv50_ir_o2n.h"
  
  //#define GM107_DEBUG_SCHED_DATA
  
-@@ -3291,6 +3292,20 @@ CodeEmitterGM107::emitSULDx()
+@@ -3291,6 +3293,20 @@ CodeEmitterGM107::emitSULDx()
        emitField(0x34, 1, 1);
     emitSUTarget();
  
@@ -287,7 +322,58 @@ index 04717c8..90b2043 100644
     switch (insn->dType) {
     case TYPE_S8:   type = 1; break;
     case TYPE_U16:  type = 2; break;
-@@ -3749,6 +3764,9 @@ private:
+@@ -3315,13 +3331,19 @@ CodeEmitterGM107::emitSUREDx()
+ {
+    const TexInstruction *insn = this->insn->asTex();
+    uint8_t type = 0, subOp;
++   // Ounce2NX change: an image bound by number has its own encoding (SUATOM
++   // with bit 54 clear): the handle in bits 36-48, the type in bits 51-53. The
++   // register form has no immediate: with the load and store's bit 51 the
++   // atomic took its handle from a register nobody had set (Zelda's SMAA
++   // weights were never written).
++   const bool bound = insn->src(2).getFile() != FILE_GPR;
+ 
+    if (insn->subOp == NV50_IR_SUBOP_ATOM_CAS)
+-      emitInsn(0xeac00000);
++      emitInsn(bound ? 0xea800000 : 0xeac00000);
+    else
+-      emitInsn(0xea600000);
++      emitInsn(bound ? 0xea000000 : 0xea600000);
+ 
+-   if (insn->op == OP_SUREDB)
++   if (insn->op == OP_SUREDB && !bound)
+       emitField(0x34, 1, 1);
+    emitSUTarget();
+ 
+@@ -3345,13 +3367,16 @@ CodeEmitterGM107::emitSUREDx()
+       subOp = insn->subOp;
+    }
+ 
+-   emitField(0x24, 3, type);
++   emitField(bound ? 0x33 : 0x24, 3, type);
+    emitField(0x1d, 4, subOp);
+    emitGPR  (0x14, insn->src(1));
+    emitGPR  (0x08, insn->src(0));
+    emitGPR  (0x00, insn->def(0));
+ 
+-   emitSUHandle(2);
++   if (bound)
++      emitField(0x24, 13, insn->getSrc(2)->asImm()->reg.data.u32);
++   else
++      emitSUHandle(2);
+ }
+ 
+ /*******************************************************************************
+@@ -3739,7 +3764,7 @@ CodeEmitterGM107::getMinEncodingSize(const Instruction *i) const
+ class SchedDataCalculatorGM107 : public Pass
+ {
+ public:
+-   SchedDataCalculatorGM107(const TargetGM107 *targ) : lastDualIssued(false), targ(targ) {}
++   SchedDataCalculatorGM107(const TargetGM107 *targ) : lastDualIssued(false), targ(targ), o2nBlockBars(false), o2nAcross(false) {}
+ 
+ private:
+    struct RegScores
+@@ -3749,6 +3774,9 @@ private:
           int p[8];
           int c;
        } rd, wr;
@@ -297,7 +383,7 @@ index 04717c8..90b2043 100644
        int base;
  
        void rebase(const int base)
-@@ -3761,6 +3779,8 @@ private:
+@@ -3761,6 +3789,8 @@ private:
           for (int i = 0; i < 256; ++i) {
              rd.r[i] += delta;
              wr.r[i] += delta;
@@ -306,7 +392,7 @@ index 04717c8..90b2043 100644
           }
           for (int i = 0; i < 8; ++i) {
              rd.p[i] += delta;
-@@ -3773,6 +3793,7 @@ private:
+@@ -3773,6 +3803,7 @@ private:
        {
           memset(&rd, 0, sizeof(rd));
           memset(&wr, 0, sizeof(wr));
@@ -314,7 +400,7 @@ index 04717c8..90b2043 100644
        }
        int getLatest(const ScoreData& d) const
        {
-@@ -3804,6 +3825,8 @@ private:
+@@ -3804,6 +3835,8 @@ private:
           for (int i = 0; i < 256; ++i) {
              rd.r[i] = MAX2(rd.r[i], that->rd.r[i]);
              wr.r[i] = MAX2(wr.r[i], that->wr.r[i]);
@@ -323,9 +409,11 @@ index 04717c8..90b2043 100644
           }
           for (int i = 0; i < 8; ++i) {
              rd.p[i] = MAX2(rd.p[i], that->rd.p[i]);
-@@ -3844,8 +3867,8 @@ private:
+@@ -3843,9 +3876,10 @@ private:
+ 
     void commitInsn(const Instruction *, int);
     int calcDelay(const Instruction *, int) const;
++   int o2nCalcDelayAt(const BasicBlock *, int, std::vector<bool> &) const; // Ounce2NX change
     void setDelay(Instruction *, int, const Instruction *);
 -   void recordWr(const Value *, int, int);
 -   void checkRd(const Value *, int, int&) const;
@@ -334,15 +422,10 @@ index 04717c8..90b2043 100644
  
     inline void emitYield(Instruction *);
     inline void emitStall(Instruction *, uint8_t);
-@@ -3863,25 +3886,28 @@ private:
+@@ -3863,6 +3897,33 @@ private:
  
     inline void printSchedInfo(int, const Instruction *) const;
  
--   struct LiveBarUse {
--      LiveBarUse(Instruction *insn, Instruction *usei)
--         : insn(insn), usei(usei) { }
--      Instruction *insn;
--      Instruction *usei;
 +   // Ounce2NX change: what is still under way at a point of the code.
 +   struct Pending
 +   {
@@ -355,32 +438,57 @@ index 04717c8..90b2043 100644
 +      void clear() { memset(this, 0, sizeof(*this)); }
 +      void wait(unsigned mask);
 +      void join(const Pending &);
-    };
--
--   struct LiveBarDef {
--      LiveBarDef(Instruction *insn, Instruction *defi)
--         : insn(insn), defi(defi) { }
--      Instruction *insn;
--      Instruction *defi;
++   };
 +   struct Access
 +   {
 +      int first, last;
 +      bool write;
-    };
--
--   bool insertBarriers(BasicBlock *);
--
--   bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
--   Instruction *findFirstUse(const Instruction *) const;
--   Instruction *findFirstDef(const Instruction *) const;
++   };
 +   bool registersOf(const Value *, int &first, int &last) const;
 +   void accesses(const Instruction *, std::vector<Access> &) const;
 +   int pickBarrier(const Pending &, int done, int need, int avoid) const;
 +   void assignBarriers(Function *);
++
++   // Ounce2NX change: uam --o2n-fast sets its barriers block by block instead
++   // (insertBarriers), as that is what its shaders were tested with.
++   bool o2nBlockBars;
++
+    struct LiveBarUse {
+       LiveBarUse(Instruction *insn, Instruction *usei)
+          : insn(insn), usei(usei) { }
+@@ -3878,6 +3939,31 @@ private:
+    };
  
-    bool needRdDepBar(const Instruction *) const;
-    bool needWrDepBar(const Instruction *) const;
-@@ -4016,15 +4042,19 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
+    bool insertBarriers(BasicBlock *);
++   bool o2nInsertBarriers(BasicBlock *); // Ounce2NX change
++
++   // Ounce2NX change (uam --o2n-fast): what is in flight on each barrier at the
++   // end of a block, so that the next ones wait only where a register of it is
++   // touched. known: false until the block was visited, and where everything
++   // has to be waited for.
++   struct O2nFlight {
++      O2nFlight() : known(false) { memset(b, 0, sizeof(b)); }
++      struct Regs {
++         uint32_t gpr[8]; // a bit for each register
++         uint8_t pred;
++         bool flags;
++      };
++      struct Bar {
++         int count;
++         Regs wr, rd;  // written when it is done, read until then
++      } b[6];
++      bool known;
++   };
++   std::vector<O2nFlight> o2nFlight; // by block
++   bool o2nAcross;
++   static void o2nAddReg(O2nFlight::Regs &, const Value *);
++   static bool o2nHasReg(const O2nFlight::Regs &, const Value *);
++   static bool o2nTouches(const O2nFlight::Bar &, const Instruction *);
++   static bool o2nWaitsAll(const Instruction *);
+ 
+    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
+    Instruction *findFirstUse(const Instruction *) const;
+@@ -4016,15 +4102,19 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
  }
  
  void
@@ -402,7 +510,7 @@ index 04717c8..90b2043 100644
        break;
     case FILE_PREDICATE:
        // To immediately use a predicate set by any instructions, the minimum
-@@ -4040,8 +4070,11 @@ SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
+@@ -4040,8 +4130,11 @@ SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
  }
  
  void
@@ -415,7 +523,7 @@ index 04717c8..90b2043 100644
     int a = v->reg.data.id, b;
     int ready = cycle;
  
-@@ -4049,7 +4082,7 @@ SchedDataCalculatorGM107::checkRd(const Value *v, int cycle, int &delay) const
+@@ -4049,7 +4142,7 @@ SchedDataCalculatorGM107::checkRd(const Value *v, int cycle, int &delay) const
     case FILE_GPR:
        b = a + v->reg.size / 4;
        for (int r = a; r < b; ++r)
@@ -424,7 +532,7 @@ index 04717c8..90b2043 100644
        break;
     case FILE_PREDICATE:
        ready = MAX2(ready, score->rd.p[a]);
-@@ -4068,9 +4101,10 @@ void
+@@ -4068,9 +4161,10 @@ void
  SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
  {
     const int ready = cycle + targ->getLatency(insn);
@@ -436,11 +544,13 @@ index 04717c8..90b2043 100644
  
  #ifdef GM107_DEBUG_SCHED_DATA
     score->print(cycle);
-@@ -4085,8 +4119,10 @@ SchedDataCalculatorGM107::calcDelay(const Instruction *insn, int cycle) const
+@@ -4085,14 +4179,38 @@ SchedDataCalculatorGM107::calcDelay(const Instruction *insn, int cycle) const
  {
     int delay = 0, ready = cycle;
  
-+   const int after = readDelay(targ, insn);
++   // uam --o2n-fast keeps the waits its shaders were tested with: every
++   // reader waits for the whole result.
++   const int after = o2nBlockBars ? 0 : readDelay(targ, insn);
 +
     for (int s = 0; insn->srcExists(s); ++s)
 -      checkRd(insn->getSrc(s), cycle, delay);
@@ -448,19 +558,46 @@ index 04717c8..90b2043 100644
  
     // TODO: make use of getReadLatency()!
  
-@@ -4109,7 +4145,10 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+    return MAX2(delay, ready - cycle);
+ }
+ 
++// Ounce2NX change: what the code entered at bb asks for, when its first
++// instruction may be in a later block: --o2n-fast leaves empty blocks behind.
++int
++SchedDataCalculatorGM107::o2nCalcDelayAt(const BasicBlock *bb, int cycle, std::vector<bool> &seen) const
++{
++   const Instruction *first = bb->getEntry();
++   if (first)
++      return calcDelay(first, cycle);
++   int delay = 0;
++   if (seen[bb->getId()])
++      return delay;
++   seen[bb->getId()] = true;
++   for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
++      const int d = ei.getType() == Graph::Edge::BACK ? score->getLatest() - cycle :
++                    o2nCalcDelayAt(BasicBlock::get(ei.getNode()), cycle, seen);
++      delay = MAX2(delay, d);
++   }
++   return delay;
++}
++
+ void
+ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+                                    const Instruction *next)
+@@ -4109,7 +4227,11 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
         insn->op == OP_QUADPOP) {
        delay = 0xd;
     } else
 -   if (cl == OPCLASS_FLOW || insn->join) {
-+   if ((cl == OPCLASS_FLOW && insn->op != OP_JOINAT &&
-+        insn->op != OP_PREBREAK) || insn->join) {
++   if ((cl == OPCLASS_FLOW && (o2nBlockBars || (insn->op != OP_JOINAT &&
++        insn->op != OP_PREBREAK))) || insn->join) {
 +      // Ounce2NX change: SSY and PBK only note an address; NVIDIA's compiler
-+      // goes on after one cycle.
++      // goes on after one cycle. (uam --o2n-fast waits after them as before,
++      // as its shaders were tested with.)
        delay = 0xd;
     }
  
-@@ -4119,7 +4158,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+@@ -4119,7 +4241,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
     if (delay <= GM107_MIN_ISSUE_DELAY && (wr & rd) != 7) {
        // Barriers take one additional clock cycle to become active on top of
        // the clock consumed by the instruction producing it.
@@ -475,26 +612,13 @@ index 04717c8..90b2043 100644
           delay = 0x2;
        } else {
           int wt = getWtDepBar(next);
-@@ -4214,205 +4259,303 @@ SchedDataCalculatorGM107::needWrDepBar(const Instruction *insn) const
+@@ -4214,6 +4342,112 @@ SchedDataCalculatorGM107::needWrDepBar(const Instruction *insn) const
     return false;
  }
  
--// Helper function for findFirstUse() and findFirstDef()
--bool
--SchedDataCalculatorGM107::doesInsnWriteTo(const Instruction *insn,
--                                          const Value *val) const
 +void
 +SchedDataCalculatorGM107::Pending::wait(unsigned mask)
- {
--   if (val->reg.file != FILE_GPR &&
--       val->reg.file != FILE_PREDICATE &&
--       val->reg.file != FILE_FLAGS)
--      return false;
--
--   for (int d = 0; insn->defExists(d); ++d) {
--      const Value* def = insn->getDef(d);
--      int minGPR = def->reg.data.id;
--      int maxGPR = minGPR + def->reg.size / 4 - 1;
++{
 +   if (!(mask & busy))
 +      return;
 +   for (int r = 0; r < REGS; ++r) {
@@ -503,8 +627,7 @@ index 04717c8..90b2043 100644
 +   }
 +   busy &= ~mask;
 +}
- 
--      if (def->reg.file != val->reg.file)
++
 +void
 +SchedDataCalculatorGM107::Pending::join(const Pending &that)
 +{
@@ -514,59 +637,20 @@ index 04717c8..90b2043 100644
 +   }
 +   for (int b = 0; b < 6; ++b) {
 +      if (!(that.busy >> b & 1))
-          continue;
--
--      if (def->reg.file == FILE_GPR) {
--         if (val->reg.data.id + val->reg.size / 4 - 1 < minGPR ||
--             val->reg.data.id > maxGPR)
--            continue;
--         return true;
--      } else
--      if (def->reg.file == FILE_PREDICATE) {
--         if (val->reg.data.id != minGPR)
--            continue;
--         return true;
--      } else
--      if (def->reg.file == FILE_FLAGS) {
--         if (val->reg.data.id != minGPR)
--            continue;
--         return true;
--      }
++         continue;
 +      const bool both = busy >> b & 1;
 +      done[b] = both ? MAX2(done[b], that.done[b]) : that.done[b];
 +      need[b] = both ? MIN2(need[b], that.need[b]) : that.need[b];
-    }
--
--   return false;
++   }
 +   busy |= that.busy;
- }
- 
--// Find the next instruction inside the same basic block which uses (reads or
--// writes from) the output of the given instruction in order to avoid RaW and
--// WaW hazards.
--Instruction *
--SchedDataCalculatorGM107::findFirstUse(const Instruction *bari) const
++}
++
 +// The registers of an operand as small numbers, false for none (r255 and p7
 +// are constants).
 +bool
 +SchedDataCalculatorGM107::registersOf(const Value *v, int &first,
 +                                      int &last) const
- {
--   Instruction *insn, *next;
--
--   if (!bari->defExists(0))
--      return NULL;
--
--   for (insn = bari->next; insn != NULL; insn = next) {
--      next = insn->next;
--
--      for (int s = 0; insn->srcExists(s); ++s)
--         if (doesInsnWriteTo(bari, insn->getSrc(s)))
--            return insn;
--
--      for (int d = 0; insn->defExists(d); ++d)
--         if (doesInsnWriteTo(bari, insn->getDef(d)))
--            return insn;
++{
 +   if (!v)
 +      return false;
 +   const int id = v->reg.data.id;
@@ -587,14 +671,9 @@ index 04717c8..90b2043 100644
 +      return true;
 +   default:
 +      return false;
-    }
--   return NULL;
- }
- 
--// Find the next instruction inside the same basic block which overwrites, at
--// least, one source of the given instruction in order to avoid WaR hazards.
--Instruction *
--SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
++   }
++}
++
 +void
 +SchedDataCalculatorGM107::accesses(const Instruction *i,
 +                                   std::vector<Access> &list) const
@@ -619,20 +698,10 @@ index 04717c8..90b2043 100644
 +int
 +SchedDataCalculatorGM107::pickBarrier(const Pending &p, int done, int need,
 +                                      int avoid) const
- {
--   Instruction *insn, *next;
--
--   if (!bari->srcExists(0))
--      return NULL;
--
--   for (insn = bari->next; insn != NULL; insn = next) {
--      next = insn->next;
++{
 +   static const int freeCost[7] = { 0, 24, 12, 6, 3, 1, 0 };
 +   int free = 0, best = -1, bestCost = 0;
- 
--      for (int s = 0; bari->srcExists(s); ++s)
--         if (doesInsnWriteTo(insn, bari->getSrc(s)))
--            return insn;
++
 +   for (int b = 0; b < 6; ++b)
 +      free += !(p.busy >> b & 1);
 +   for (int b = 0; b < 6; ++b) {
@@ -649,46 +718,310 @@ index 04717c8..90b2043 100644
 +         best = b;
 +         bestCost = cost;
 +      }
-    }
--   return NULL;
++   }
 +   return best;
++}
++
+ // Helper function for findFirstUse() and findFirstDef()
+ bool
+ SchedDataCalculatorGM107::doesInsnWriteTo(const Instruction *insn,
+@@ -4298,6 +4532,270 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+    return NULL;
  }
  
--// Dependency barriers:
--// This pass is a bit ugly and could probably be improved by performing a
--// better allocation.
++// Ounce2NX change: the registers of barriers in flight across blocks.
++void
++SchedDataCalculatorGM107::o2nAddReg(O2nFlight::Regs &r, const Value *v)
++{
++   v = v->rep();
++   const int id = v->reg.data.id;
++   if (v->reg.file == FILE_GPR) {
++      for (int i = id; i < id + MAX2(v->reg.size / 4, 1) && i < 255; ++i)
++         r.gpr[i / 32] |= 1u << (i % 32);
++   } else
++   if (v->reg.file == FILE_PREDICATE) {
++      r.pred |= 1 << id;
++   } else
++   if (v->reg.file == FILE_FLAGS) {
++      r.flags = true;
++   }
++}
++
++bool
++SchedDataCalculatorGM107::o2nHasReg(const O2nFlight::Regs &r, const Value *v)
++{
++   v = v->rep();
++   const int id = v->reg.data.id;
++   if (v->reg.file == FILE_GPR) {
++      for (int i = id; i < id + MAX2(v->reg.size / 4, 1) && i < 255; ++i)
++         if (r.gpr[i / 32] & (1u << (i % 32)))
++            return true;
++   } else
++   if (v->reg.file == FILE_PREDICATE) {
++      return r.pred & (1 << id);
++   } else
++   if (v->reg.file == FILE_FLAGS) {
++      return r.flags;
++   }
++   return false;
++}
++
++bool
++SchedDataCalculatorGM107::o2nTouches(const O2nFlight::Bar &b, const Instruction *insn)
++{
++   for (int s = 0; insn->srcExists(s); ++s)
++      if (o2nHasReg(b.wr, insn->getSrc(s)))
++         return true;
++   for (int d = 0; insn->defExists(d); ++d)
++      if (o2nHasReg(b.wr, insn->getDef(d)) || o2nHasReg(b.rd, insn->getDef(d)))
++         return true;
++   return false;
++}
++
++// Code this pass does not see runs next (a call, a return), or other threads
++// and the order of memory are involved: nothing stays in flight.
++bool
++SchedDataCalculatorGM107::o2nWaitsAll(const Instruction *insn)
++{
++   switch (insn->op) {
++   case OP_CALL:
++   case OP_RET:
++   case OP_PRERET:
++   case OP_BAR:
++   case OP_MEMBAR:
++   case OP_EMIT:
++   case OP_RESTART:
++   case OP_QUADON:
++   case OP_QUADPOP:
++      return true;
++   default:
++      return false;
++   }
++}
++
++// Ounce2NX change: see insertBarriers.
++bool
++SchedDataCalculatorGM107::o2nInsertBarriers(BasicBlock *bb)
++{
++   const int NONE = 0x7fffffff;
++   O2nFlight fl; // what is in flight, with its registers (--o2n-fast only)
++   unsigned came = 0; // the barriers something before this block may have left in flight
++   // per barrier: whether something is in flight on it, and the serial of the
++   // first instruction that has to wait for it (NONE: none in this block)
++   bool used[6] = { false, false, false, false, false, false };
++   int first[6] = { NONE, NONE, NONE, NONE, NONE, NONE };
++   // how many are in flight on it: the width of the hardware's counters is not
++   // documented, so at CAP the next one waits for them first
++   const int CAP = 32;
++   int count[6] = { 0, 0, 0, 0, 0, 0 };
++   Instruction *insn, *next;
++
++   int n = 0;
++   for (insn = bb->getEntry(); insn != NULL; insn = insn->next)
++      insn->serial = n++;
++
++   if (o2nAcross) {
++      // What the blocks before this one left in flight. A block a later one
++      // branches back to, or one after a block not seen yet, waits for all.
++      fl.known = true;
++      for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next()) {
++         const O2nFlight &in = o2nFlight.at(BasicBlock::get(ei.getNode())->getId());
++         if (ei.getType() == Graph::Edge::BACK || !in.known) {
++            fl = O2nFlight();
++            break;
++         }
++         for (int b = 0; b < 6; ++b) {
++            O2nFlight::Bar &o = fl.b[b];
++            const O2nFlight::Bar &i = in.b[b];
++            o.count = MAX2(o.count, i.count);
++            for (int w = 0; w < 8; ++w) {
++               o.wr.gpr[w] |= i.wr.gpr[w];
++               o.rd.gpr[w] |= i.rd.gpr[w];
++            }
++            o.wr.pred |= i.wr.pred;
++            o.rd.pred |= i.rd.pred;
++            o.wr.flags |= i.wr.flags;
++            o.rd.flags |= i.rd.flags;
++         }
++      }
++      if (!fl.known) {
++         if (!bb->getEntry()) {
++            // no instruction to wait at: the blocks after this one do
++            o2nFlight.at(bb->getId()) = fl;
++            return true;
++         }
++         for (int b = 0; b < 6; ++b)
++            emitWtDepBar(bb->getEntry(), b);
++         came = 0x3f;
++         fl.known = true;
++      }
++      for (int b = 0; b < 6; ++b) {
++         if (!fl.b[b].count)
++            continue;
++         came |= 1 << b;
++         used[b] = true;
++         count[b] = fl.b[b].count;
++         for (insn = bb->getEntry(); insn; insn = insn->next)
++            if (o2nTouches(fl.b[b], insn))
++               break;
++         if (insn)
++            first[b] = insn->serial;
++      }
++   }
++
++   for (insn = bb->getEntry(); insn != NULL; insn = next) {
++      next = insn->next;
++
++      // At the program's end too: a pixel shader's results leave in registers
++      // that the exit does not name, so nothing else waits for what is still to
++      // be written there (tools/shaders/o2n_timing.py found such exits).
++      const bool all = insn->op == OP_EXIT ||
++         (o2nAcross && (o2nWaitsAll(insn) || (insn->prev && insn->prev->op == OP_CALL)));
++      for (int b = 0; b < 6; ++b) {
++         if ((used[b] && insn->serial >= first[b]) || all) {
++            emitWtDepBar(insn, b);
++            used[b] = false;
++            first[b] = NONE;
++            count[b] = 0;
++            memset(&fl.b[b], 0, sizeof(fl.b[b]));
++         }
++      }
++
++      const bool need_wr_bar = needWrDepBar(insn);
++      const bool need_rd_bar = needRdDepBar(insn);
++      const Instruction *usei = need_wr_bar ? findFirstUse(insn) : NULL;
++
++      if (need_wr_bar) {
++         const int use = usei ? usei->serial : NONE;
++         int id = -1;
++         if (use == NONE) {
++            // with the others no one in this block reads
++            for (int b = 0; b < 5; ++b)
++               if (used[b] && first[b] == NONE)
++                  id = b;
++         }
++         for (int b = 0; b < 5 && id < 0; ++b)
++            if (!used[b])
++               id = b;
++         if (id < 0) {
++            // the next first reader at or after this one's: what is already
++            // in flight there was issued earlier, so the wait gets no longer
++            for (int b = 0; b < 5; ++b)
++               if (first[b] >= use && (id < 0 || first[b] < first[id]))
++                  id = b;
++         }
++         if (id < 0) {
++            for (int b = 0; b < 5; ++b)
++               if (id < 0 || first[b] > first[id])
++                  id = b;
++         }
++         if (count[id] >= CAP) {
++            emitWtDepBar(insn, id);
++            first[id] = NONE;
++            count[id] = 0;
++            memset(&fl.b[id], 0, sizeof(fl.b[id]));
++         }
++         used[id] = true;
++         ++count[id];
++         for (int d = 0; insn->defExists(d); ++d)
++            o2nAddReg(fl.b[id].wr, insn->getDef(d));
++         first[id] = MIN2(first[id], use);
++         emitWrDepBar(insn, id);
++      }
++
++      if (need_rd_bar) {
++         const Instruction *defi = findFirstDef(insn);
++         if (usei && defi && usei->serial <= defi->serial)
++            continue;
++         // nothing in this block overwrites the sources: the next block waits
++         // on every barrier, so one is still needed
++         if (count[5] >= CAP) {
++            emitWtDepBar(insn, 5);
++            first[5] = NONE;
++            count[5] = 0;
++            memset(&fl.b[5], 0, sizeof(fl.b[5]));
++         }
++         used[5] = true;
++         ++count[5];
++         for (int s = 0; insn->srcExists(s); ++s)
++            o2nAddReg(fl.b[5].rd, insn->getSrc(s));
++         first[5] = MIN2(first[5], defi ? defi->serial : NONE);
++         emitRdDepBar(insn, 5);
++      }
++   }
++
++   if (o2nAcross) {
++      // A thread group runs both ways of a branch one after the other, and
++      // each adds to the same counters: only a few are left at a block's end.
++      const int LEFT = 8;
++      insn = bb->getExit();
++      for (int b = 0; b < 6 && insn; ++b) {
++         if (!used[b] || count[b] <= LEFT || getWrDepBar(insn) == b || getRdDepBar(insn) == b)
++            continue;
++         emitWtDepBar(insn, b);
++         used[b] = false;
++      }
++      for (int b = 0; b < 6; ++b) {
++         if (used[b])
++            fl.b[b].count = count[b];
++         else
++            memset(&fl.b[b], 0, sizeof(fl.b[b]));
++      }
++      o2nFlight.at(bb->getId()) = fl;
++   }
++
++   // Remove unnecessary barrier waits.
++   BitSet alive_bars(6, 1);
++   for (int b = 0; b < 6; ++b)
++      if (came & (1 << b))
++         alive_bars.set(b);
++   for (insn = bb->getEntry(); insn != NULL; insn = insn->next) {
++      const int wr = getWrDepBar(insn), rd = getRdDepBar(insn), wt = getWtDepBar(insn);
++      for (int idx = 0; idx < 6; ++idx) {
++         if (!(wt & (1 << idx)))
++            continue;
++         if (!alive_bars.test(idx))
++            insn->sched &= ~(1 << (11 + idx));
++         else
++            alive_bars.clr(idx);
++      }
++      if (wr < 6)
++         alive_bars.set(wr);
++      if (rd < 6)
++         alive_bars.set(rd);
++   }
++   return true;
++}
++
+ // Dependency barriers:
+ // This pass is a bit ugly and could probably be improved by performing a
+ // better allocation.
+@@ -4307,6 +4805,17 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+ bool
+ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
+ {
++   // Ounce2NX change: a better allocation. Barriers are counters, so several
++   // instructions in flight may share one; a wait then waits for all of them.
++   // The old code (below) lost the barrier of every result first read in
++   // another block until the end of this one, then gave barrier 5 to both the
++   // write and the read side of everything else: a run of loads whose address
++   // registers are reused waited for each load's data before the next one.
++   // Here barrier 5 is for reads only (they end soon after issue), results
++   // not read in this block share one barrier, and a write that finds none
++   // free shares the one whose first reader comes next at or after its own.
++   if (!getenv("O2N_UAM_OLD_BARS"))
++      return o2nInsertBarriers(bb);
+    std::list<LiveBarUse> live_uses;
+    std::list<LiveBarDef> live_defs;
+    Instruction *insn, *next;
+@@ -4415,6 +4924,199 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
+    return true;
+ }
+ 
 +// Ounce2NX change, in place of insertBarriers: sets the barriers of the
 +// instructions without a fixed latency, and the waits for them, over the whole
 +// function.
- //
--// The main idea is to avoid WaR and RaW hazards by emitting read/write
--// dependency barriers using the control codes.
--bool
--SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
--{
--   std::list<LiveBarUse> live_uses;
--   std::list<LiveBarDef> live_defs;
--   Instruction *insn, *next;
--   BitSet bars(6, 1);
--   int bar_id;
--
--   for (insn = bb->getEntry(); insn != NULL; insn = next) {
--      Instruction *usei = NULL, *defi = NULL;
--      bool need_wr_bar, need_rd_bar;
--
--      next = insn->next;
--
--      // Expire old barrier uses.
--      for (std::list<LiveBarUse>::iterator it = live_uses.begin();
--           it != live_uses.end();) {
--         if (insn->serial >= it->usei->serial) {
--            int wr = getWrDepBar(it->insn);
--            emitWtDepBar(insn, wr);
--            bars.clr(wr); // free barrier
--            it = live_uses.erase(it);
--            continue;
--         }
--         ++it;
++//
 +// insertBarriers gave each of them the next free barrier and all that did not
 +// fit the last one, so a short wait there lasted as long as the longest thing
 +// under way; it held barriers for operands nothing overwrites; and every
@@ -712,47 +1045,17 @@ index 04717c8..90b2043 100644
 +         const int from = place[BasicBlock::get(ei.getNode())->getId()];
 +         if (from < 0)
 +            waitAll[b] = true;
-       }
--
--      // Expire old barrier defs.
--      for (std::list<LiveBarDef>::iterator it = live_defs.begin();
--           it != live_defs.end();) {
--         if (insn->serial >= it->defi->serial) {
--            int rd = getRdDepBar(it->insn);
--            emitWtDepBar(insn, rd);
--            bars.clr(rd); // free barrier
--            it = live_defs.erase(it);
--            continue;
--         }
--         ++it;
++      }
 +      place[bb->getId()] = b;
 +      for (Instruction *i = bb->getEntry(); i; i = i->next) {
 +         i->sched = 0x7e0;
 +         code.push_back(i);
 +         regs.push_back(std::vector<Access>());
 +         accesses(i, regs.back());
-       }
++      }
 +   }
 +   begin[count] = code.size();
- 
--      need_wr_bar = needWrDepBar(insn);
--      need_rd_bar = needRdDepBar(insn);
--
--      if (need_wr_bar) {
--         // When the instruction requires to emit a write dependency barrier
--         // (all which write something at a variable latency), find the next
--         // instruction which reads the outputs (or writes to them, potentially
--         // completing before this insn.
--         usei = findFirstUse(insn);
--
--         // Allocate and emit a new barrier.
--         bar_id = bars.findFreeRange(1);
--         if (bar_id == -1)
--            bar_id = 5;
--         bars.set(bar_id);
--         emitWrDepBar(insn, bar_id);
--         if (usei)
--            live_uses.push_back(LiveBarUse(insn, usei));
++
 +   // When each instruction could start if there were barriers for everything.
 +   std::vector<int> start(code.size() + 1, 0);
 +   {
@@ -786,25 +1089,7 @@ index 04717c8..90b2043 100644
 +            t += targ->getOpClass(i->op) == OPCLASS_FLOW &&
 +                 i->op != OP_JOINAT && i->op != OP_PREBREAK ? 13 : 1;
 +         }
-       }
--
--      if (need_rd_bar) {
--         // When the instruction requires to emit a read dependency barrier
--         // (all which read something at a variable latency), find the next
--         // instruction which will write the inputs.
--         defi = findFirstDef(insn);
--
--         if (usei && defi && usei->serial <= defi->serial)
--            continue;
--
--         // Allocate and emit a new barrier.
--         bar_id = bars.findFreeRange(1);
--         if (bar_id == -1)
--            bar_id = 5;
--         bars.set(bar_id);
--         emitRdDepBar(insn, bar_id);
--         if (defi)
--            live_defs.push_back(LiveBarDef(insn, defi));
++      }
 +      start[code.size()] = t;
 +   }
 +
@@ -823,27 +1108,8 @@ index 04717c8..90b2043 100644
 +         for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end();
 +              ei.next())
 +            p.join(atEnd[place[BasicBlock::get(ei.getNode())->getId()]]);
-       }
--   }
--
--   // Remove unnecessary barrier waits.
--   BitSet alive_bars(6, 1);
--   for (insn = bb->getEntry(); insn != NULL; insn = next) {
--      int wr, rd, wt;
--
--      next = insn->next;
- 
--      wr = getWrDepBar(insn);
--      rd = getRdDepBar(insn);
--      wt = getWtDepBar(insn);
--
--      for (int idx = 0; idx < 6; ++idx) {
--         if (!(wt & (1 << idx)))
--            continue;
--         if (!alive_bars.test(idx)) {
--            insn->sched &= ~(1 << (11  + idx));
--         } else {
--            alive_bars.clr(idx);
++      }
++
 +      for (int n = begin[b]; n < begin[b + 1]; ++n) {
 +         Instruction *i = code[n];
 +         const std::vector<Access> &a = regs[n];
@@ -929,7 +1195,7 @@ index 04717c8..90b2043 100644
 +               p.need[id] = was ? MIN2(p.need[id], u) : u;
 +               p.busy |= 1 << id;
 +            }
-          }
++         }
 +         const int covers = rd >= 0 ? rd : wr;
 +         for (size_t k = 0; k < a.size(); ++k)
 +            for (int r = a[k].first; r <= a[k].last; ++r)
@@ -941,67 +1207,104 @@ index 04717c8..90b2043 100644
 +                  p.result[r] = wr >= 0 ? 1 << wr : 0;
 +                  p.operand[r] = 0;
 +               }
-       }
--
--      if (wr < 6)
--         alive_bars.set(wr);
--      if (rd < 6)
--         alive_bars.set(rd);
-    }
--
--   return true;
- }
- 
++      }
++   }
++}
++
  bool
-@@ -4425,6 +4568,7 @@ SchedDataCalculatorGM107::visit(Function *func)
+ SchedDataCalculatorGM107::visit(Function *func)
+ {
+@@ -4425,6 +5127,16 @@ SchedDataCalculatorGM107::visit(Function *func)
     scoreBoards.resize(func->cfg.getSize());
     for (size_t i = 0; i < scoreBoards.size(); ++i)
        scoreBoards[i].wipe();
-+   assignBarriers(func);
++   // Ounce2NX change: uam --o2n-fast keeps its own barriers, set block by
++   // block in visit(BasicBlock) (O2N_UAM_LOCAL_BARS, O2N_UAM_OLD_BARS: as
++   // before it knew what earlier blocks left in flight, to compare). Every
++   // other build takes assignBarriers.
++   o2nBlockBars = prog->optLevel >= O2N_FAST_LEVEL;
++   o2nAcross = o2nBlockBars && !getenv("O2N_UAM_LOCAL_BARS") &&
++               !getenv("O2N_UAM_OLD_BARS");
++   o2nFlight.assign(func->cfg.getSize(), O2nFlight());
++   if (!o2nBlockBars)
++      assignBarriers(func);
     return true;
  }
  
-@@ -4434,18 +4578,9 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+@@ -4434,17 +5146,20 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
     Instruction *insn, *next = NULL;
     int cycle = 0;
  
 -   for (Instruction *insn = bb->getEntry(); insn; insn = insn->next) {
 -      /*XXX*/
 -      insn->sched = 0x7e0;
--   }
--
++   // Ounce2NX change: uam --o2n-fast (assignBarriers did this for the others)
++   if (o2nBlockBars) {
++      for (insn = bb->getEntry(); insn; insn = insn->next)
++         insn->sched = 0x7e0;
+    }
+ 
     if (!debug_get_bool_option("NV50_PROG_SCHED", true))
        return true;
  
 -   // Insert read/write dependency barriers for instructions which don't
 -   // operate at a fixed latency.
 -   insertBarriers(bb);
--
++   // Ounce2NX change: uam --o2n-fast inserts its read/write dependency
++   // barriers here, for the instructions of this block which don't operate at
++   // a fixed latency.
++   if (o2nBlockBars)
++      insertBarriers(bb);
+ 
     score = &scoreBoards.at(bb->getId());
  
-    for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next()) {
-@@ -4461,18 +4596,6 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+@@ -4461,14 +5176,13 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
     score->print(cycle);
  #endif
  
--   // Because barriers are allocated locally (intra-BB), we have to make sure
--   // that all produced barriers have been consumed before entering inside a
++   // Ounce2NX change: uam --o2n-fast only (assignBarriers needs none of this).
+    // Because barriers are allocated locally (intra-BB), we have to make sure
+    // that all produced barriers have been consumed before entering inside a
 -   // new basic block. The best way is to do a global allocation pre RA but
 -   // it's really more difficult, especially because of the phi nodes. Anyways,
 -   // it seems like that waiting on a barrier which has already been consumed
 -   // doesn't add any additional cost, it's just not elegant!
--   Instruction *start = bb->getEntry();
++   // new basic block. With o2nAcross o2nInsertBarriers knows what the blocks
++   // before this one left in flight, and waits where it is needed.
+    Instruction *start = bb->getEntry();
 -   if (start && bb->cfg.incidentCount() > 0) {
--      for (int b = 0; b < 6; b++)
--         emitWtDepBar(start, b);
--   }
--
-    for (insn = bb->getEntry(); insn && insn->next; insn = insn->next) {
-       next = insn->next;
- 
-@@ -4556,6 +4679,9 @@ CodeEmitterGM107::prepareEmission(Function *func)
++   if (o2nBlockBars && start && bb->cfg.incidentCount() > 0 && !o2nAcross) {
+       for (int b = 0; b < 6; b++)
+          emitWtDepBar(start, b);
+    }
+@@ -4514,6 +5228,11 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+          next = out->getEntry();
+          if (next) {
+             bbDelay = MAX2(bbDelay, calcDelay(next, cycle));
++         } else
++         if (prog->optLevel >= O2N_FAST_LEVEL) { // Ounce2NX change
++            std::vector<bool> seen(scoreBoards.size(), false);
++            const int d = o2nCalcDelayAt(out, cycle, seen);
++            bbDelay = MAX2(bbDelay, d);
+          } else {
+             // When the outgoing BB is empty, make sure to set the number of
+             // stall counts needed by the instruction because we don't know the
+@@ -4524,6 +5243,8 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+          // Wait until all dependencies are satisfied.
+          const int regsFree = score->getLatest();
+          next = out->getFirst();
++         if (!next && prog->optLevel >= O2N_FAST_LEVEL) // Ounce2NX change
++            bbDelay = MAX2(bbDelay, regsFree - cycle);
+          for (int c = cycle; next && c < regsFree; next = next->next) {
+             bbDelay = MAX2(bbDelay, calcDelay(next, c));
+             c += getStall(next);
+@@ -4555,7 +5276,13 @@ CodeEmitterGM107::prepareEmission(Function *func)
+ {
     SchedDataCalculatorGM107 sched(targGM107);
     CodeEmitter::prepareEmission(func);
++   // Ounce2NX change: uam --o2n-fast
++   if (func->getProgram()->optLevel >= O2N_FAST_LEVEL)
++      o2nSchedule(func, targGM107, func->getProgram()->driver->o2nRegs);
     sched.run(func, true, true);
 +   schedChoice.cycles += loneCycles(targGM107, func);
 +   for (int b = 0; b < func->bbCount; ++b)
@@ -1010,7 +1313,7 @@ index 04717c8..90b2043 100644
  
  static inline uint32_t sizeToBundlesGM107(uint32_t size)
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..34e2e3b 100644
+index 7ac4268..21daa5c 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -1057,7 +1360,38 @@ index 7ac4268..34e2e3b 100644
               insn.getSrc(0).getFile() != TGSI_FILE_MEMORY ||
               memoryFiles[insn.getSrc(0).getIndex(0)].mem_type ==
               TGSI_MEMORY_TYPE_GLOBAL)) {
-@@ -2730,6 +2740,27 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -1756,6 +1766,8 @@ private:
+    // Symbol *getResourceBase(int r);
+    void getImageCoords(std::vector<Value *>&, int s);
+ 
++   bool isRawGlobal(tgsi::Instruction::SrcRegister resource) const;
++   Value *rawGlobalAddress();
+    void handleLOAD(Value *dst0[4]);
+    void handleSTORE();
+    void handleATOM(Value *dst0[4], DataType, uint16_t subOp);
+@@ -2718,6 +2730,21 @@ Converter::getImageCoords(std::vector<Value *> &coords, int s)
+ 
+ // For raw loads, granularity is 4 byte.
+ // Usage of the texture read mask on OP_SULDP is not allowed.
++bool
++Converter::isRawGlobal(tgsi::Instruction::SrcRegister resource) const
++{
++   return resource.getFile() == TGSI_FILE_MEMORY &&
++      code->memoryFiles[resource.getIndex(0)].mem_type == TGSI_MEMORY_TYPE_GLOBAL;
++}
++
++Value *
++Converter::rawGlobalAddress()
++{
++   Value *address = getScratch(8);
++   mkOp2(OP_MERGE, TYPE_U64, address, fetchSrc(1, 0), fetchSrc(1, 1));
++   return address;
++}
++
+ void
+ Converter::handleLOAD(Value *dst0[4])
+ {
+@@ -2730,8 +2757,81 @@ Converter::handleLOAD(Value *dst0[4])
        ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
  
     switch (tgsi.getSrc(0).getFile()) {
@@ -1084,9 +1418,111 @@ index 7ac4268..34e2e3b 100644
 +      break;
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
++      if (isRawGlobal(tgsi.getSrc(0))) {
++         /* Ounce2NX change: o2nGlobalLoad2 and o2nGlobalLoad4 come from
++          * naturally aligned 64/128-bit hardware LDG instructions (and gmem
++          * table entries are page-aligned). Emit one 128-bit or 64-bit OP_LOAD
++          * for aligned contiguous channels directly, because MemoryOpt::combineLd
++          * refuses indirect loads in TYPE_COMPUTE (mesh/task/compute shaders)
++          * where generic SSBO pointers may be unaligned. */
++         uint32_t mask = 0;
++         bool identity = true;
++         for (c = 0; c < 4; ++c) {
++            if (!dst0[c])
++               continue;
++            mask |= 1u << c;
++            if (tgsi.getSrc(0).getSwizzle(c) != c)
++               identity = false;
++         }
++         if (identity && (mask == 0xf || (mask & 0x3) == 0x3 || (mask & 0xc) == 0xc)) {
++            auto emitRawVec = [&](int first, int count) {
++               const DataType ty = typeOfSize(count * 4);
++               Value *off = rawGlobalAddress();
++               Symbol *sym = makeSym(TGSI_FILE_MEMORY, r, -1, first, first * 4);
++               sym->reg.size = count * 4;
++               Instruction *ld = mkLoad(ty, dst0[first], sym, off);
++               for (int k = 1; k < count; ++k)
++                  ld->setDef(k, dst0[first + k]);
++               ld->cache = tgsi.getCacheMode();
++               if (ind)
++                  ld->setIndirect(0, 1, ind);
++            };
++            if (mask == 0xf) {
++               emitRawVec(0, 4);
++            } else {
++               if ((mask & 0x3) == 0x3) {
++                  emitRawVec(0, 2);
++               } else {
++                  if (mask & 0x1)
++                     emitRawVec(0, 1);
++                  if (mask & 0x2)
++                     emitRawVec(1, 1);
++               }
++               if ((mask & 0xc) == 0xc) {
++                  emitRawVec(2, 2);
++               } else {
++                  if (mask & 0x4)
++                     emitRawVec(2, 1);
++                  if (mask & 0x8)
++                     emitRawVec(3, 1);
++               }
++            }
++            break;
++         }
++      }
        for (c = 0; c < 4; ++c) {
+          if (!dst0[c])
+             continue;
+@@ -2740,7 +2840,10 @@ Converter::handleLOAD(Value *dst0[4])
+          Symbol *sym;
+          uint32_t src0_component_offset = tgsi.getSrc(0).getSwizzle(c) * 4;
+ 
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (isRawGlobal(tgsi.getSrc(0))) {
++            off = rawGlobalAddress();
++            sym = makeSym(TGSI_FILE_MEMORY, r, -1, c, src0_component_offset);
++         } else if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(0, info) +
+@@ -2887,7 +2990,12 @@ Converter::handleSTORE()
+ 
+          Symbol *sym;
+          Value *off;
+-         if (tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
++         if (tgsi.getDst(0).getFile() == TGSI_FILE_MEMORY &&
++             code->memoryFiles[r].mem_type == TGSI_MEMORY_TYPE_GLOBAL) {
++            off = getScratch(8);
++            mkOp2(OP_MERGE, TYPE_U64, off, fetchSrc(0, 0), fetchSrc(0, 1));
++            sym = makeSym(TGSI_FILE_MEMORY, r, -1, c, 4 * c);
++         } else if (tgsi.getSrc(0).getFile() == TGSI_FILE_IMMEDIATE) {
+             off = NULL;
+             sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
+                           tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
+@@ -3004,9 +3112,10 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+             continue;
+ 
+          Instruction *insn;
+-         Value *off = fetchSrc(1, c);
++         bool raw = isRawGlobal(tgsi.getSrc(0));
++         Value *off = raw ? rawGlobalAddress() : fetchSrc(1, c);
+          Value *sym;
+-         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
++         if (!raw && tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
+             sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
+                           tgsi.getSrc(1).getValueU32(c, info));
+          else
+@@ -3015,7 +3124,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+             insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
+          else
+             insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
+-         if (tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
++         if (raw || tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE)
+             insn->setIndirect(0, 0, off);
+          if (ind)
+             insn->setIndirect(0, 1, ind);
 diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
-index e9a9981..b6b3cd7 100644
+index e9a9981..3dfc7f0 100644
 --- a/mesa-imported/codegen/nv50_ir_graph.cpp
 +++ b/mesa-imported/codegen/nv50_ir_graph.cpp
 @@ -139,6 +139,34 @@ bool Graph::Node::detach(Graph::Node *node)
@@ -1124,40 +1560,39 @@ index e9a9981..b6b3cd7 100644
  // Cut a node from the graph, deleting all attached edges.
  void Graph::Node::cut()
  {
-@@ -296,18 +324,33 @@ private:
-             continue;
-          node->tag = 0;
+@@ -280,6 +308,10 @@ public:
+    virtual void reset() { pos = 0; }
  
-+         // Ounce2NX change: tag counts a block's forward edges seen so far,
-+         // negated once a CROSS edge queued it. A block whose first edges
-+         // were TREE or FORWARD and whose last one is CROSS was never queued
-+         // (the CROSS case queued only at a count of 1), and its code was
-+         // left out of the program: the last CROSS edge queues it now. Every
-+         // other block is queued as before. A block already visited is left
-+         // alone (a later entry for it was skipped anyway).
-          for (Graph::EdgeIterator ei = node->outgoing(); !ei.end(); ei.next()) {
-+            Graph::Node *to = ei.getNode();
-+            if (to->getSequence() == sequence)
-+               continue;
+ private:
++   // Ounce2NX change: Node::tag while searching holds the edges seen so far and
++   // whether the first of them was a cross edge (which queued the node already).
++   enum { TAG_COUNT = 0xffff, TAG_CROSS = 0x10000 };
++
+    void search(Graph::Node *node, const int sequence)
+    {
+       Stack bb, cross;
+@@ -300,14 +332,23 @@ private:
              switch (ei.getType()) {
              case Graph::Edge::TREE:
              case Graph::Edge::FORWARD:
 -               if (++(ei.getNode()->tag) == ei.getNode()->incidentCountFwd())
--                  bb.push(ei.getNode());
-+               to->tag += to->tag < 0 ? -1 : 1;
-+               if ((to->tag < 0 ? -to->tag : to->tag) == to->incidentCountFwd())
-+                  bb.push(to);
++               if ((++(ei.getNode()->tag) & TAG_COUNT) == ei.getNode()->incidentCountFwd())
+                   bb.push(ei.getNode());
                 break;
              case Graph::Edge::BACK:
                 continue;
              case Graph::Edge::CROSS:
 -               if (++(ei.getNode()->tag) == 1)
--                  cross.push(ei.getNode());
-+               if (to->tag <= 0) {
-+                  if (--to->tag == -1)
-+                     cross.push(to);
-+               } else if (++to->tag == to->incidentCountFwd()) {
-+                  cross.push(to);
++               if ((++(ei.getNode()->tag) & TAG_COUNT) == 1) {
++                  ei.getNode()->tag |= TAG_CROSS;
+                   cross.push(ei.getNode());
++               } else if (!(ei.getNode()->tag & TAG_CROSS) &&
++                          (ei.getNode()->tag & TAG_COUNT) == ei.getNode()->incidentCountFwd()) {
++                  // The last edge into a node no earlier edge queued (a tree
++                  // edge came first): without this the node was never visited
++                  // and the code lacked it. The exit block of a main function
++                  // that returns early is one.
++                  bb.push(ei.getNode());
 +               }
                 break;
              default:
@@ -1175,10 +1610,22 @@ index fc85e78..ba0f500 100644
  
        inline EdgeIterator outgoing(bool reverse = false) const;
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-index a3ff9a6..b655e50 100644
+index a3ff9a6..4abd1e0 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-@@ -2591,9 +2591,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
+@@ -1688,6 +1688,11 @@ NVC0LoweringPass::handleATOM(Instruction *atom)
+       else if (targ->getChipset() < NVISA_GM107_CHIPSET)
+          handleSharedATOMNVE4(atom);
+       return true;
++   // Ounce2NX change: a raw global atomic (o2nGlobalAtomic*) already holds its
++   // whole 64-bit address. The default case below added storage buffer 0's
++   // base to it, and the atomic wrote elsewhere. Upstream Mesa returns here.
++   case FILE_MEMORY_GLOBAL:
++      return true;
+    default:
+       assert(atom->src(0).getFile() == FILE_MEMORY_BUFFER);
+       base = loadBufInfo64(ind, atom->getSrc(0)->reg.fileIndex * 16);
+@@ -2591,9 +2596,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
  {
     processSurfaceCoordsGM107(su);
  
@@ -1202,25 +1649,1828 @@ index a3ff9a6..b655e50 100644
     }
  
     if (su->op == OP_SUREDP) {
+diff --git a/mesa-imported/codegen/nv50_ir_o2n.cpp b/mesa-imported/codegen/nv50_ir_o2n.cpp
+new file mode 100644
+index 0000000..2541008
+--- /dev/null
++++ b/mesa-imported/codegen/nv50_ir_o2n.cpp
+@@ -0,0 +1,1764 @@
++/*
++ * Ounce2NX addition (uam --o2n-fast, optimization level 4): passes that cut the
++ * latency of a shader without changing a result bit. Off unless asked for: the
++ * code of every other compile stays as it was.
++ *
++ * - O2nFlushFold: the translator writes a flushing comparison of the original
++ *   code as (abs(a) < FLT_MIN ? 0.0 : a) < (abs(b) < FLT_MIN ? 0.0 : b). Each
++ *   side was a comparison, two predicated moves and 13 clocks for the
++ *   predicate. The hardware's comparison flushes its own inputs (.FTZ): -0 and
++ *   +0 compare equal and a NaN stays one, so the result is the same.
++ * - O2nSysvals: one read of each system value a thread keeps.
++ * - O2nIfConvert, O2nSelectFold: small branches without side effects become
++ *   selections, so that the runs of code below are longer.
++ * - Scheduler: Maxwell issues in order and an arithmetic result takes 6 clocks
++ *   (a predicate 13). The code generator kept the source's order, where most
++ *   instructions wait for the one before them. After register allocation and
++ *   the emission order, blocks that can only be entered from the one before
++ *   them are joined, values that live within such a run of code are spread
++ *   over the free registers (the allocator reuses the same few, which ties the
++ *   code to its order), and each run is list scheduled by critical path.
++ *   Stalls and dependency barriers are worked out after it as before
++ *   (SchedDataCalculatorGM107).
++ */
++
++#include "codegen/nv50_ir.h"
++#include "codegen/nv50_ir_target_gm107.h"
++#include "codegen/nv50_ir_o2n.h"
++#include "codegen/nv50_ir_build_util.h"
++
++#include <algorithm>
++#include <queue>
++#include <set>
++#include <map>
++#include <vector>
++
++namespace nv50_ir {
++
++// =============================================================================
++
++namespace {
++
++const uint32_t FLT_MIN_BITS = 0x00800000;
++
++// A float operand down to the value it is made from: through moves and
++// separate negations and absolute values.
++struct Operand
++{
++   Value *v;     // what is read: an LValue, or a Symbol of constant memory
++   bool neg, abs;
++};
++
++bool
++isConstLoad(const Instruction *i)
++{
++   return (i->op == OP_LOAD || i->op == OP_MOV) && !i->saturate && !i->getPredicate() &&
++          i->src(0).getFile() == FILE_MEMORY_CONST && !i->src(0).mod &&
++          !i->src(0).isIndirect(0) && !i->src(0).isIndirect(1) && typeSizeof(i->dType) == 4;
++}
++
++Operand
++resolve(const ValueRef &ref)
++{
++   Operand o = { ref.get(), ref.mod.neg() != 0, ref.mod.abs() != 0 };
++
++   for (int n = 0; n < 8; ++n) {
++      const Instruction *i = o.v->getUniqueInsn();
++      if (!i || i->saturate || i->getPredicate() || !i->defExists(0) || i->defExists(1))
++         break;
++      if (i->srcExists(1))
++         break;
++      if (i->op != OP_MOV && !((i->op == OP_NEG || i->op == OP_ABS) && i->dType == TYPE_F32 && i->sType == TYPE_F32))
++         break;
++      if (typeSizeof(i->dType) != 4 || i->src(0).getFile() != FILE_GPR || i->getSrc(0)->reg.size != 4)
++         break;
++      bool neg = i->src(0).mod.neg() != 0, abs = i->src(0).mod.abs() != 0;
++      if (i->op == OP_MOV && (neg || abs))
++         break;
++      if (i->op == OP_ABS) {
++         neg = false;
++         abs = true;
++      } else
++      if (i->op == OP_NEG) {
++         neg = !neg;
++      }
++      // o reads (neg)(abs) of this result
++      if (o.abs) {
++         // the sign inside an absolute value says nothing
++      } else {
++         o.neg = o.neg != neg;
++         o.abs = abs;
++      }
++      o.v = i->getSrc(0);
++   }
++   return o;
++}
++
++bool
++sameValue(const Value *a, const Value *b)
++{
++   if (a == b)
++      return true;
++   const Instruction *i = a->getUniqueInsn(), *j = b->getUniqueInsn();
++   return i && j && isConstLoad(i) && isConstLoad(j) && i->getSrc(0)->equals(j->getSrc(0), true);
++}
++
++bool
++isFlushLimit(const ValueRef &ref)
++{
++   ImmediateValue imm;
++   return !ref.mod && ref.getImmediate(imm) && imm.reg.data.u32 == FLT_MIN_BITS;
++}
++
++} // anonymous namespace
++
++class O2nFlushFold : public Pass
++{
++public:
++   O2nFlushFold() : folded(0) { }
++   unsigned folded;
++
++private:
++   virtual bool visit(BasicBlock *);
++   bool isTest(const Value *, Operand &, bool &inverse) const;
++   bool isFlush(Value *, Value *&base, Modifier &) const;
++   bool flushed(const ValueRef &) const;
++};
++
++// Whether v (a mask or a predicate) says that |x| < FLT_MIN (false for a NaN), or the opposite.
++bool
++O2nFlushFold::isTest(const Value *v, Operand &x, bool &inverse) const
++{
++   inverse = false;
++   for (int n = 0; n < 8; ++n) {
++      const Instruction *i = v->getUniqueInsn();
++      if (!i || i->getPredicate() || i->saturate || i->defExists(1))
++         return false;
++      if (i->op == OP_MOV || i->op == OP_NOT) {
++         if (i->src(0).getFile() != FILE_GPR || i->src(0).mod || typeSizeof(i->dType) != 4)
++            return false;
++         inverse = inverse != (i->op == OP_NOT);
++         v = i->getSrc(0);
++         continue;
++      }
++      if (i->op != OP_SET || i->srcExists(2))
++         return false;
++      const CondCode cc = const_cast<Instruction *>(i)->asCmp()->getCondition();
++      ImmediateValue imm;
++      if (i->sType == TYPE_U32 || i->sType == TYPE_S32) {
++         // a mask against zero
++         int m;
++         if (i->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
++            m = 1;
++         else
++         if (i->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
++            m = 0;
++         else
++            return false;
++         if (i->src(m).getFile() != FILE_GPR || i->src(m).mod)
++            return false;
++         if ((cc & 7) == CC_EQ)
++            inverse = !inverse;
++         else
++         if ((cc & 7) != CC_NE)
++            return false;
++         v = i->getSrc(m);
++         continue;
++      }
++      if (i->sType != TYPE_F32 || (i->dType == TYPE_F32))
++         return false;
++      int s;
++      if (isFlushLimit(i->src(1)) && cc == CC_LT)
++         s = 0;
++      else
++      if (isFlushLimit(i->src(0)) && cc == CC_GT)
++         s = 1;
++      else
++         return false;
++      x = resolve(i->src(s));
++      return x.abs && !x.neg;
++   }
++   return false;
++}
++
++// Whether v is (abs(x) < FLT_MIN ? 0.0 : x): the value x reads, and how.
++bool
++O2nFlushFold::isFlush(Value *v, Value *&base, Modifier &mod) const
++{
++   if (v->reg.size != 4)
++      return false;
++   const Instruction *i = v->getUniqueInsn();
++   for (int n = 0; n < 8 && i && i->op == OP_MOV && !i->saturate && !i->getPredicate() &&
++        i->src(0).getFile() == FILE_GPR && !i->src(0).mod && typeSizeof(i->dType) == 4; ++n)
++      i = i->getSrc(0)->getUniqueInsn();
++   if (!i || i->def(0).getFile() != FILE_GPR)
++      return false;
++
++   const ValueRef *sel[2]; // what it is when the test says yes, no
++   Operand x;
++   bool inverse;
++   if (i->op == OP_SLCT) {
++      if (typeSizeof(i->sType) != 4 || isFloatType(i->sType) ||
++          (const_cast<Instruction *>(i)->asCmp()->getCondition() & 7) != CC_NE || !isTest(i->getSrc(2), x, inverse))
++         return false;
++      sel[0] = &i->src(0);
++      sel[1] = &i->src(1);
++   } else
++   if (i->op == OP_PHI) {
++      if (!i->srcExists(1) || i->srcExists(2))
++         return false;
++      BasicBlock *join = i->bb;
++      if (join->cfg.incidentCount() != 2)
++         return false;
++      BasicBlock *in[2];
++      Graph::EdgeIterator ei = join->cfg.incident();
++      in[0] = BasicBlock::get(ei.getNode());
++      ei.next();
++      in[1] = BasicBlock::get(ei.getNode());
++      if (in[0] == in[1])
++         return false;
++      BasicBlock *fork = join->idom();
++      if (!fork || fork->cfg.outgoingCount() != 2 || !fork->getExit())
++         return false;
++      const FlowInstruction *bra = fork->getExit()->asFlow();
++      if (!bra || bra->op != OP_BRA || !bra->getPredicate() || (bra->cc != CC_P && bra->cc != CC_NOT_P))
++         return false;
++      // each way to the join: from the fork itself, or a block only the fork enters
++      bool taken[2];
++      for (int k = 0; k < 2; ++k) {
++         if (in[k] != fork) {
++            if (in[k]->cfg.incidentCount() != 1 || in[k]->cfg.outgoingCount() != 1)
++               return false;
++            if (BasicBlock::get(in[k]->cfg.incident().getNode()) != fork)
++               return false;
++         }
++         taken[k] = bra->target.bb == (in[k] == fork ? join : in[k]);
++      }
++      if (taken[0] == taken[1] || !isTest(bra->getPredicate(), x, inverse))
++         return false;
++      const int yes = taken[0] == (bra->cc == CC_P) ? 0 : 1;
++      sel[0] = &i->src(yes);
++      sel[1] = &i->src(!yes);
++   } else {
++      return false;
++   }
++   if (inverse)
++      std::swap(sel[0], sel[1]);
++
++   ImmediateValue imm;
++   if (!sel[0]->getImmediate(imm) || imm.reg.data.u32 != 0 || sel[1]->getFile() != FILE_GPR)
++      return false;
++   const Operand b = resolve(*sel[1]);
++   if (x.v->reg.file != FILE_GPR || !sameValue(x.v, b.v))
++      return false;
++   base = x.v; // read in the test, so it reaches the join
++   mod = Modifier((b.neg ? NV50_IR_MOD_NEG : 0) | (b.abs ? NV50_IR_MOD_ABS : 0));
++   return true;
++}
++
++// Whether flushing this operand cannot change it.
++bool
++O2nFlushFold::flushed(const ValueRef &ref) const
++{
++   ImmediateValue imm;
++   if (ref.getImmediate(imm)) {
++      const uint32_t m = imm.reg.data.u32 & 0x7fffffff;
++      return m == 0 || m >= FLT_MIN_BITS;
++   }
++   const Instruction *i = ref.get()->getUniqueInsn();
++   return i && i->op == OP_CVT && i->dType == TYPE_F32 && !isFloatType(i->sType);
++}
++
++bool
++O2nFlushFold::visit(BasicBlock *bb)
++{
++   // the graphics stages flush every float operation already (NVC0LegalizeSSA::handleFTZ)
++   const bool always = prog->getType() != Program::TYPE_COMPUTE;
++
++   for (Instruction *i = bb->getEntry(); i; i = i->next) {
++      if (i->op != OP_SET && i->op != OP_SET_AND && i->op != OP_SET_OR && i->op != OP_SET_XOR)
++         continue;
++      if (i->sType != TYPE_F32)
++         continue;
++      Value *base[2];
++      Modifier mod[2];
++      bool hit[2];
++      for (int s = 0; s < 2; ++s)
++         hit[s] = i->src(s).getFile() == FILE_GPR && isFlush(i->getSrc(s), base[s], mod[s]);
++      if (!hit[0] && !hit[1])
++         continue;
++      if (!always && !i->ftz && !((hit[0] || flushed(i->src(0))) && (hit[1] || flushed(i->src(1)))))
++         continue;
++      for (int s = 0; s < 2; ++s) {
++         if (!hit[s])
++            continue;
++         const Modifier m = i->src(s).mod * mod[s];
++         i->setSrc(s, base[s]);
++         i->src(s).mod = m;
++         ++folded;
++      }
++      i->ftz = 1;
++   }
++   return true;
++}
++
++bool
++o2nFoldFlushes(Program *prog)
++{
++   O2nFlushFold pass;
++   return pass.run(prog);
++}
++
++// =============================================================================
++
++// Structured code in, straight code out: where both ways of a branch meet
++// again at once, do little and have no side effects, both are computed and the
++// results selected by the condition. FlatteningPass would have put the same
++// instructions under a predicate, after register allocation, each of them
++// waiting for it. Loads from constant memory count as free of side effects
++// (the address is in the instruction), loads from global memory do not.
++class O2nIfConvert : public Pass
++{
++public:
++   O2nIfConvert() : converted(0) { }
++   unsigned converted;
++
++private:
++   virtual bool visit(Function *);
++   bool convert(BasicBlock *);
++   bool isPure(const Instruction *) const;
++   bool countArm(BasicBlock *, int &) const;
++
++   BuildUtil bld;
++};
++
++bool
++O2nIfConvert::isPure(const Instruction *i) const
++{
++   if (i->fixed || i->getPredicate() || i->join || i->exit || i->terminator ||
++       i->dType == TYPE_F64 || i->sType == TYPE_F64)
++      return false;
++   switch (i->op) {
++   case OP_LOAD:
++      return i->src(0).getFile() == FILE_MEMORY_CONST && !i->src(0).isIndirect(0) && !i->src(0).isIndirect(1);
++   case OP_MOV:
++      switch (i->src(0).getFile()) {
++      case FILE_GPR:
++      case FILE_IMMEDIATE:
++         return i->def(0).getFile() == FILE_GPR;
++      case FILE_MEMORY_CONST:
++         return !i->src(0).isIndirect(0) && !i->src(0).isIndirect(1);
++      default:
++         return false;
++      }
++   case OP_ADD:
++   case OP_SUB:
++   case OP_MUL:
++   case OP_MAD:
++   case OP_FMA:
++   case OP_SHLADD:
++   case OP_AND:
++   case OP_OR:
++   case OP_XOR:
++   case OP_NOT:
++   case OP_SHL:
++   case OP_SHR:
++   case OP_MAX:
++   case OP_MIN:
++   case OP_SET:
++   case OP_SET_AND:
++   case OP_SET_OR:
++   case OP_SET_XOR:
++   case OP_SLCT:
++   case OP_ABS:
++   case OP_NEG:
++   case OP_SAT:
++   case OP_CVT:
++   case OP_FLOOR:
++   case OP_CEIL:
++   case OP_TRUNC:
++   case OP_RCP:
++   case OP_RSQ:
++   case OP_SQRT:
++   case OP_LG2:
++   case OP_EX2:
++   case OP_SIN:
++   case OP_COS:
++   case OP_PRESIN:
++   case OP_PREEX2:
++   case OP_EXTBF:
++   case OP_INSBF:
++   case OP_BFIND:
++   case OP_POPCNT:
++   case OP_MERGE:
++   case OP_SPLIT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++bool
++O2nIfConvert::countArm(BasicBlock *bb, int &n) const
++{
++   if (bb->cfg.incidentCount() != 1 || bb->getPhi() || bb->joinAt)
++      return false;
++   for (const Instruction *i = bb->getEntry(); i; i = i->next) {
++      if (i == bb->getExit() && i->op == OP_BRA && !i->getPredicate())
++         break;
++      if (i->asFlow() || !isPure(i))
++         return false;
++      switch (i->op) {
++      case OP_MOV:
++      case OP_LOAD:
++      case OP_ABS:
++      case OP_NEG:
++      case OP_MERGE:
++      case OP_SPLIT:
++         break; // most of them fold into what reads them
++      case OP_RCP:
++      case OP_RSQ:
++      case OP_SQRT:
++      case OP_LG2:
++      case OP_EX2:
++      case OP_SIN:
++      case OP_COS:
++         n += 4; // their unit takes one thread group in four clocks
++         break;
++      default:
++         ++n;
++         break;
++      }
++   }
++   return true;
++}
++
++bool
++O2nIfConvert::convert(BasicBlock *fork)
++{
++   const int LIMIT = 12; // instructions that take time, both arms together
++
++   const unsigned arms = fork->initiatesSimpleConditional();
++   if (!arms || !fork->getExit())
++      return false;
++   FlowInstruction *bra = fork->getExit()->asFlow();
++   if (!bra || bra->op != OP_BRA || !bra->getPredicate() || (bra->cc != CC_P && bra->cc != CC_NOT_P) ||
++       bra->getPredicate()->reg.file != FILE_PREDICATE)
++      return false;
++
++   BasicBlock *out[2], *join;
++   Graph::EdgeIterator ei = fork->cfg.outgoing();
++   out[0] = BasicBlock::get(ei.getNode());
++   if (ei.getType() == Graph::Edge::BACK || ei.getType() == Graph::Edge::CROSS)
++      return false;
++   ei.next();
++   out[1] = BasicBlock::get(ei.getNode());
++   if (ei.getType() == Graph::Edge::BACK || ei.getType() == Graph::Edge::CROSS)
++      return false;
++   if (arms == 3) {
++      join = BasicBlock::get(out[0]->cfg.outgoing().getNode());
++   } else {
++      if (out[!(arms & 1)]->cfg.outgoingCount() != 1)
++         return false;
++      join = out[arms & 1];
++      if (BasicBlock::get(out[!(arms & 1)]->cfg.outgoing().getNode()) != join)
++         return false;
++   }
++   if (join == fork || out[0] == out[1] || join->cfg.incidentCount() != 2 || join->idom() != fork)
++      return false;
++   if (bra->target.bb != out[0] && bra->target.bb != out[1])
++      return false;
++   int n = 0;
++   for (int k = 0; k < 2; ++k)
++      if (out[k] != join && !countArm(out[k], n))
++         return false;
++   if (n > LIMIT)
++      return false;
++   if (fork->joinAt && fork->joinAt->asFlow()->target.bb != join)
++      return false;
++   for (const Instruction *phi = join->getPhi(); phi && phi->op == OP_PHI; phi = phi->next)
++      if (phi->def(0).getFile() != FILE_GPR || phi->getDef(0)->reg.size != 4)
++         return false;
++   Instruction *def = bra->getPredicate()->getUniqueInsn();
++   if (!def || def->op != OP_SET || def->srcExists(2) || def->defExists(1) || def->getPredicate())
++      return false;
++
++   // the condition as a mask
++   Value *mask = NULL;
++   bool inverse = bra->cc == CC_NOT_P; // the branch is taken when the mask is zero
++   ImmediateValue imm;
++   const int cc = def->asCmp()->getCondition() & 7;
++   if ((def->sType == TYPE_U32 || def->sType == TYPE_S32) && (cc == CC_NE || cc == CC_EQ)) {
++      for (int s = 0; s < 2 && !mask; ++s)
++         if (def->src(s).getImmediate(imm) && imm.reg.data.u32 == 0 && def->src(!s).getFile() == FILE_GPR &&
++             !def->src(!s).mod)
++            mask = def->getSrc(!s);
++      if (mask && cc == CC_EQ)
++         inverse = !inverse;
++   }
++   if (!mask) {
++      Instruction *set = cloneShallow(func, def);
++      mask = new_LValue(func, FILE_GPR);
++      mask->reg.size = 4;
++      set->dType = TYPE_U32;
++      set->setDef(0, mask);
++      fork->insertBefore(bra, set);
++   }
++
++   // what each way brings to the join: sources in the order of its incident edges
++   BasicBlock *in[2];
++   ei = join->cfg.incident();
++   in[0] = BasicBlock::get(ei.getNode());
++   ei.next();
++   in[1] = BasicBlock::get(ei.getNode());
++   const int taken = (in[0] == fork ? join : in[0]) == bra->target.bb ? 0 : 1;
++   const int yes = inverse ? !taken : taken;
++
++   // no way back from here
++   for (int k = 0; k < 2; ++k) {
++      if (out[k] == join)
++         continue;
++      Instruction *next;
++      for (Instruction *i = out[k]->getEntry(); i; i = next) {
++         next = i->next;
++         if (i->op == OP_BRA) {
++            delete_Instruction(prog, i);
++         } else {
++            out[k]->remove(i);
++            fork->insertBefore(bra, i);
++         }
++      }
++   }
++   for (Instruction *phi = join->getPhi(), *next; phi && phi->op == OP_PHI; phi = next) {
++      next = phi->next;
++      Value *dst = phi->getDef(0), *a = phi->getSrc(yes), *b = phi->getSrc(!yes);
++      Instruction *i;
++      const bool noA = !a->getInsn() || a->getInsn()->op == OP_NOP, noB = !b->getInsn() || b->getInsn()->op == OP_NOP;
++      phi->setDef(0, NULL);
++      if (noA || noB || a == b) { // one that was never set
++         i = new_Instruction(func, OP_MOV, TYPE_U32);
++         i->setSrc(0, noA ? b : a);
++      } else {
++         i = new_CmpInstruction(func, OP_SLCT);
++         i->asCmp()->setCond = CC_NE;
++         i->setType(TYPE_U32, TYPE_U32);
++         i->setSrc(0, a);
++         i->setSrc(1, b);
++         i->setSrc(2, mask);
++      }
++      i->setDef(0, dst);
++      fork->insertBefore(bra, i);
++      delete_Instruction(prog, phi);
++   }
++   delete_Instruction(prog, bra);
++   if (fork->joinAt) {
++      Instruction *at = fork->joinAt;
++      fork->joinAt = NULL;
++      delete_Instruction(prog, at);
++      Instruction *j = join->getEntry();
++      if (j && j->op == OP_JOIN)
++         delete_Instruction(prog, j);
++   }
++
++   // the join's code and ways on are the fork's now
++   for (int k = 0; k < 2; ++k) {
++      fork->cfg.detach(&out[k]->cfg);
++      if (out[k] != join) {
++         out[k]->cfg.detach(&join->cfg);
++         fork->dom.detach(&out[k]->dom);
++      }
++   }
++   fork->dom.detach(&join->dom);
++   while (join->getEntry()) {
++      Instruction *i = join->getEntry();
++      join->remove(i);
++      fork->insertTail(i);
++   }
++   fork->joinAt = join->joinAt;
++   join->joinAt = NULL;
++   fork->cfg.takeOutgoing(&join->cfg);
++   for (Graph::EdgeIterator di = join->dom.outgoing(); !di.end(); di = join->dom.outgoing()) {
++      Graph::Node *c = di.getNode();
++      join->dom.detach(c);
++      fork->dom.attach(c, Graph::Edge::TREE);
++   }
++   // out of the tree: it goes before the blocks do
++   for (int k = 0; k < 2; ++k)
++      if (out[k] != join)
++         out[k]->dom.cut();
++   join->dom.cut();
++   if (func->cfgExit == &join->cfg)
++      func->cfgExit = &fork->cfg;
++   ++converted;
++   return true;
++}
++
++bool
++O2nIfConvert::visit(Function *fn)
++{
++   bld.setProgram(prog);
++   for (bool again = true; again;) {
++      again = false;
++      std::vector<BasicBlock *> bbs;
++      for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next())
++         bbs.push_back(BasicBlock::get(*it));
++      for (size_t k = 0; k < bbs.size(); ++k) {
++         // a block merged into another has no way on
++         if (bbs[k]->cfg.outgoingCount() != 2)
++            continue;
++         while (convert(bbs[k]))
++            again = true;
++      }
++   }
++   return true;
++}
++
++// What the selections and masks of O2nIfConvert come to.
++class O2nSelectFold : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++   Instruction *def(const Value *) const;
++   bool isMask(const Value *, int depth = 0) const;
++   bool isImm(const ValueRef &, uint32_t) const;
++   bool holds(const Value *all, operation, const Value *one, int depth = 0) const;
++   void handleNOT(Instruction *);
++   void handleSLCT(Instruction *);
++   void handleLogic(Instruction *);
++
++   BuildUtil bld;
++};
++
++Instruction *
++O2nSelectFold::def(const Value *v) const
++{
++   Instruction *i = v->getUniqueInsn();
++   for (int n = 0; n < 8 && i && i->op == OP_MOV && !i->getPredicate() && !i->saturate && !i->src(0).mod &&
++        i->src(0).getFile() == FILE_GPR && typeSizeof(i->dType) == 4; ++n)
++      i = i->getSrc(0)->getUniqueInsn();
++   return i;
++}
++
++// All ones or zero.
++bool
++O2nSelectFold::isMask(const Value *v, int depth) const
++{
++   const Instruction *i = def(v);
++   if (!i || depth > 6 || i->getPredicate() || i->saturate || v->reg.file != FILE_GPR)
++      return false;
++   ImmediateValue imm;
++   switch (i->op) {
++   case OP_SET:
++   case OP_SET_AND:
++   case OP_SET_OR:
++   case OP_SET_XOR:
++      return (i->dType == TYPE_U32 || i->dType == TYPE_S32) && i->def(0).getFile() == FILE_GPR;
++   case OP_NOT:
++      return !i->src(0).mod && isMask(i->getSrc(0), depth + 1);
++   case OP_AND:
++   case OP_OR:
++   case OP_XOR:
++      return !i->src(0).mod && !i->src(1).mod && isMask(i->getSrc(0), depth + 1) && isMask(i->getSrc(1), depth + 1);
++   case OP_SLCT:
++      return !i->src(0).mod && !i->src(1).mod && isMask(i->getSrc(0), depth + 1) && isMask(i->getSrc(1), depth + 1);
++   case OP_MOV:
++      return i->src(0).getImmediate(imm) && (imm.reg.data.u32 == 0 || imm.reg.data.u32 == 0xffffffff);
++   default:
++      return false;
++   }
++}
++
++bool
++O2nSelectFold::isImm(const ValueRef &ref, uint32_t v) const
++{
++   ImmediateValue imm;
++   return !ref.mod && ref.getImmediate(imm) && imm.reg.data.u32 == v;
++}
++
++// Whether `one` is among what `all` is the AND (or OR) of.
++bool
++O2nSelectFold::holds(const Value *all, operation op, const Value *one, int depth) const
++{
++   const Instruction *i = def(all), *j = def(one);
++   if (all == one || (i && i == j))
++      return true;
++   if (!i || i->op != op || depth > 24 || i->src(0).mod || i->src(1).mod)
++      return false;
++   return holds(i->getSrc(0), op, one, depth + 1) || holds(i->getSrc(1), op, one, depth + 1);
++}
++
++void
++O2nSelectFold::handleNOT(Instruction *i)
++{
++   if (typeSizeof(i->dType) != 4 || i->getPredicate() || i->src(0).mod || i->src(0).getFile() != FILE_GPR)
++      return;
++   Instruction *s = def(i->getSrc(0));
++   if (!s)
++      return;
++   if (s->op == OP_NOT && !s->src(0).mod && !s->getPredicate() && s->src(0).getFile() == FILE_GPR) {
++      i->op = OP_MOV;
++      i->setSrc(0, s->getSrc(0));
++      return;
++   }
++   if (s->op != OP_SET || s->srcExists(2) || s->getPredicate() || s->defExists(1) ||
++       (s->dType != TYPE_U32 && s->dType != TYPE_S32))
++      return;
++   if (typeSizeof(s->sType) != 4)
++      return;
++   const CondCode cc = s->asCmp()->getCondition();
++   Instruction *n = cloneShallow(func, s);
++   n->asCmp()->setCondition(static_cast<CondCode>(isFloatType(s->sType) ? cc ^ 0xf : cc ^ 7));
++   i->bb->insertBefore(i, n);
++   Value *d = i->getDef(0);
++   i->setDef(0, NULL);
++   n->setDef(0, d);
++   delete_Instruction(prog, i);
++}
++
++void
++O2nSelectFold::handleSLCT(Instruction *i)
++{
++   const int cc = i->asCmp()->getCondition() & 7;
++   if (typeSizeof(i->dType) != 4 || typeSizeof(i->sType) != 4 || isFloatType(i->sType) || i->getPredicate() ||
++       i->saturate || i->src(0).mod || i->src(1).mod || i->src(2).mod || (cc != CC_NE && cc != CC_EQ) ||
++       !isMask(i->getSrc(2)))
++      return;
++   Value *a = i->getSrc(cc == CC_NE ? 0 : 1), *b = i->getSrc(cc == CC_NE ? 1 : 0), *m = i->getSrc(2);
++   const ValueRef &ra = i->src(cc == CC_NE ? 0 : 1), &rb = i->src(cc == CC_NE ? 1 : 0);
++   operation op;
++   bool inverse = false;
++   Value *x;
++   if (isImm(rb, 0)) {
++      op = OP_AND;
++      x = a;
++   } else
++   if (isImm(ra, 0xffffffff)) {
++      op = OP_OR;
++      x = b;
++   } else
++   if (isImm(ra, 0)) {
++      op = OP_AND;
++      x = b;
++      inverse = true;
++   } else
++   if (isImm(rb, 0xffffffff)) {
++      op = OP_OR;
++      x = a;
++      inverse = true;
++   } else {
++      return;
++   }
++   if (inverse) {
++      bld.setPosition(i, false);
++      Instruction *n = bld.mkOp1(OP_NOT, TYPE_U32, bld.getSSA(), m);
++      m = n->getDef(0);
++      handleNOT(n);
++   }
++   Value *d = i->getDef(0);
++   Instruction *l = new_Instruction(func, op, TYPE_U32);
++   i->bb->insertBefore(i, l);
++   l->setSrc(0, x);
++   l->setSrc(1, m);
++   i->setDef(0, NULL);
++   l->setDef(0, d);
++   delete_Instruction(prog, i);
++   handleLogic(l);
++}
++
++// (select(m, a, b) < c) && m: a < c is enough, whatever the rest of the
++// condition; with || it is b.
++void
++O2nSelectFold::handleLogic(Instruction *i)
++{
++   if ((i->op != OP_AND && i->op != OP_OR) || i->getPredicate() || typeSizeof(i->dType) != 4 ||
++       i->src(0).mod || i->src(1).mod || i->src(0).getFile() != FILE_GPR || i->src(1).getFile() != FILE_GPR)
++      return;
++   for (int s = 0; s < 2; ++s) {
++      Instruction *set = def(i->getSrc(s));
++      if (!set || set->op != OP_SET || set->getDef(0)->refCount() != 1 || set->getDef(0) != i->getSrc(s) ||
++          set->getPredicate())
++         continue;
++      for (int k = 0; k < 2; ++k) {
++         if (set->src(k).getFile() != FILE_GPR || set->getSrc(k)->reg.size != 4)
++            continue;
++         for (int n = 0; n < 16; ++n) {
++            Instruction *sel = def(set->getSrc(k));
++            if (!sel || sel->op != OP_SLCT || (sel->asCmp()->getCondition() & 7) != CC_NE || isFloatType(sel->sType) ||
++                sel->src(0).mod || sel->src(1).mod || sel->src(2).mod || sel->getPredicate() || sel->saturate ||
++                !isMask(sel->getSrc(2)) || !holds(i->getSrc(!s), i->op, sel->getSrc(2)))
++               break;
++            Value *v = sel->getSrc(i->op == OP_AND ? 0 : 1);
++            if (v->reg.file != FILE_GPR)
++               break;
++            set->setSrc(k, v);
++         }
++      }
++   }
++}
++
++bool
++O2nSelectFold::visit(BasicBlock *bb)
++{
++   bld.setProgram(prog);
++   Instruction *next;
++   for (Instruction *i = bb->getEntry(); i; i = next) {
++      next = i->next;
++      switch (i->op) {
++      case OP_NOT: handleNOT(i); break;
++      case OP_SLCT: handleSLCT(i); break;
++      case OP_AND:
++      case OP_OR: handleLogic(i); break;
++      default: break;
++      }
++   }
++   return true;
++}
++
++// One read of each system value that never changes for a thread, in the entry
++// block: S2R takes some 15 clocks and a read barrier, and the front-end writes
++// one at each use.
++class O2nSysvals : public Pass
++{
++private:
++   virtual bool visit(Function *);
++};
++
++bool
++O2nSysvals::visit(Function *fn)
++{
++   std::map<std::pair<int, int>, std::vector<Instruction *> > reads;
++   BasicBlock *entry = BasicBlock::get(fn->cfg.getRoot());
++   if (entry->cfg.incidentCount())
++      return true;
++   for (IteratorRef it = fn->cfg.iteratorDFS(); !it->end(); it->next()) {
++      for (Instruction *i = BasicBlock::get(*it)->getEntry(); i; i = i->next) {
++         if (i->op != OP_RDSV || i->getPredicate() || i->srcExists(1) || i->defExists(1) ||
++             i->def(0).getFile() != FILE_GPR || i->getDef(0)->reg.size != 4 || i->src(0).mod)
++            continue;
++         const Symbol *sym = i->getSrc(0)->asSym();
++         if (!sym)
++            continue;
++         switch (sym->reg.data.sv.sv) {
++         case SV_TID:
++         case SV_COMBINED_TID:
++         case SV_CTAID:
++         case SV_LANEID:
++         case SV_LANEMASK_EQ:
++         case SV_LANEMASK_LT:
++         case SV_LANEMASK_LE:
++         case SV_LANEMASK_GT:
++         case SV_LANEMASK_GE:
++            reads[std::make_pair(int(sym->reg.data.sv.sv), int(sym->reg.data.sv.index))].push_back(i);
++            break;
++         default:
++            break;
++         }
++      }
++   }
++   for (std::map<std::pair<int, int>, std::vector<Instruction *> >::iterator r = reads.begin(); r != reads.end(); ++r) {
++      std::vector<Instruction *> &v = r->second;
++      if (v.size() < 2)
++         continue;
++      // iteratorDFS gives the entry's first
++      Instruction *one = v[0];
++      if (one->bb != entry) {
++         one->bb->remove(one);
++         entry->insertHead(one);
++      }
++      for (size_t k = 1; k < v.size(); ++k) {
++         v[k]->def(0).replace(one->getDef(0), false);
++         delete_Instruction(prog, v[k]);
++      }
++   }
++   return true;
++}
++
++bool
++o2nConvertIfs(Program *prog)
++{
++   O2nSysvals sys;
++   O2nIfConvert conv;
++   O2nSelectFold fold;
++   return sys.run(prog) && conv.run(prog) && fold.run(prog);
++}
++
++// =============================================================================
++
++namespace {
++
++enum { REGS = 256, FLAG = 1 }; // general registers; the predicates and $c follow
++
++// What memory an instruction touches. Constant memory and vertex inputs never
++// change; shared, local and global memory (with images and textures) are
++// taken as apart from each other.
++// The last kind keeps the stack's pushes (SSY, PBK) in order.
++enum { M_SHARED, M_LOCAL, M_GLOBAL, M_OUT, M_STACK, M_KINDS };
++
++struct Opnd
++{
++   bool def;
++   int idx;  // in the instruction's definitions or sources
++   int reg, n;
++   int web;
++};
++
++struct Node
++{
++   Instruction *i;
++   std::vector<Opnd> ops;
++   unsigned prd, pwr;        // predicates read and written
++   bool crd, cwr;            // $c
++   bool cond;                // predicated: what it writes may stay as it was,
++                             // unless the pair of it comes next (pairUp)
++   bool fence;               // nothing moves across it
++   bool pinned;              // its registers stay
++   unsigned mrd, mwr;        // memory kinds
++   int lat;                  // until its results can be read
++   bool slow;                // at an unknown latency (a dependency barrier)
++};
++
++int
++units(const Value *v)
++{
++   return v->reg.size > 4 ? (v->reg.size + 3) / 4 : 1;
++}
++
++bool
++preFlow(operation op)
++{
++   return op == OP_JOINAT || op == OP_PREBREAK || op == OP_PRECONT || op == OP_PRERET;
++}
++
++// Typical latencies of what needs a dependency barrier, in clocks: only the
++// order follows from them.
++int
++slowLatency(const Instruction *i)
++{
++   switch (i->op) {
++   case OP_LOAD:
++      switch (i->src(0).getFile()) {
++      case FILE_MEMORY_CONST: return 45;
++      case FILE_MEMORY_SHARED: return 50;
++      case FILE_MEMORY_LOCAL: return 90;
++      default: return 230;
++      }
++   case OP_ATOM:
++      return i->src(0).getFile() == FILE_MEMORY_SHARED ? 60 : 300;
++   case OP_RDSV:
++   case OP_SHFL:
++   case OP_VFETCH:
++      return 30;
++   case OP_RCP:
++   case OP_RSQ:
++   case OP_LG2:
++   case OP_EX2:
++   case OP_SIN:
++   case OP_COS:
++   case OP_SQRT:
++   case OP_LINTERP:
++   case OP_PINTERP:
++   case OP_PIXLD:
++      return 20;
++   case OP_STORE:
++   case OP_EXPORT:
++      return 20;
++   default:
++      break;
++   }
++   if (i->asTex() && i->op != OP_SUSTB && i->op != OP_SUSTP)
++      return 260;
++   return 14;
++}
++
++class Scheduler
++{
++public:
++   Scheduler(Function *f, const TargetGM107 *t, int c)
++      : func(f), targ(t), prog(f->getProgram()), cap(c), calls(false) { }
++   void run();
++
++private:
++   Function *func;
++   const TargetGM107 *targ;
++   Program *prog;
++   int cap;    // registers the renaming may use
++   bool calls; // a called function changes registers nobody names
++
++   std::vector<Node> nodes;
++
++   void collect(Instruction *, Node &) const;
++   void collect(BasicBlock *, std::vector<Node> &) const;
++   void pairUp(BasicBlock *, std::vector<Node> &) const;
++   void join();
++   void liveness(std::vector<BitSet *> &out);
++   void rename(const BitSet &liveOut);
++   void schedule(size_t from, size_t to, std::vector<int> &order) const;
++};
++
++void
++Scheduler::collect(Instruction *i, Node &n) const
++{
++   n.i = i;
++   n.ops.clear();
++   n.prd = n.pwr = 0;
++   n.crd = n.cwr = false;
++   n.cond = i->getPredicate() != NULL;
++   n.mrd = n.mwr = 0;
++
++   for (int k = 0; k < 2; ++k) {
++      for (int s = 0; k ? i->srcExists(s) : i->defExists(s); ++s) {
++         const Value *v = k ? i->src(s).rep() : i->def(s).rep();
++         const int id = v->reg.data.id;
++         switch (v->reg.file) {
++         case FILE_GPR:
++            if (id >= 0 && id < 255) {
++               Opnd o = { !k, s, id, units(v), -1 };
++               n.ops.push_back(o);
++            }
++            break;
++         case FILE_PREDICATE:
++            if (id >= 0 && id < 7)
++               (k ? n.prd : n.pwr) |= 1u << id;
++            break;
++         case FILE_FLAGS:
++            (k ? n.crd : n.cwr) = true;
++            break;
++         default:
++            break;
++         }
++      }
++   }
++
++   if (preFlow(i->op) && !n.cond) {
++      n.fence = false;
++      n.pinned = true;
++      n.mrd = n.mwr = 1 << M_STACK;
++      n.slow = false;
++      n.lat = 1;
++      return;
++   }
++
++   n.fence = i->asFlow() != NULL || i->fixed || i->join || i->exit || i->terminator;
++   // which registers belong together is known for these only
++   n.pinned = true;
++
++   switch (i->op) {
++   case OP_LOAD:
++   case OP_STORE:
++   case OP_ATOM: {
++      unsigned m;
++      switch (i->src(0).getFile()) {
++      case FILE_MEMORY_CONST: m = 0; break;
++      case FILE_MEMORY_SHARED: m = 1 << M_SHARED; break;
++      case FILE_MEMORY_LOCAL: m = 1 << M_LOCAL; break;
++      default: m = 1 << M_GLOBAL; break;
++      }
++      n.mrd = m;
++      if (i->op != OP_LOAD)
++         n.mwr = m;
++      n.pinned = i->op == OP_ATOM || i->defExists(1) ||
++                 (i->op == OP_LOAD && i->getDef(0)->reg.size != typeSizeof(i->dType)) ||
++                 (i->op == OP_STORE && i->src(1).getFile() == FILE_GPR &&
++                  i->getSrc(1)->reg.size != typeSizeof(i->dType));
++      break;
++   }
++   case OP_VFETCH:
++      if (i->src(0).getFile() == FILE_SHADER_OUTPUT)
++         n.mrd = n.mwr = 1 << M_OUT;
++      break;
++   case OP_EXPORT:
++      n.mrd = n.mwr = 1 << M_OUT;
++      break;
++   case OP_ADD:
++   case OP_SUB:
++   case OP_MUL:
++   case OP_AND:
++   case OP_OR:
++   case OP_XOR:
++   case OP_NOT:
++   case OP_SHL:
++   case OP_SHR:
++   case OP_SHLADD:
++   case OP_MAX:
++   case OP_MIN:
++   case OP_MOV:
++   case OP_SET:
++   case OP_SET_AND:
++   case OP_SET_OR:
++   case OP_SET_XOR:
++   case OP_SELP:
++   case OP_SLCT:
++   case OP_XMAD:
++   case OP_ABS:
++   case OP_NEG:
++   case OP_CVT:
++   case OP_FLOOR:
++   case OP_CEIL:
++   case OP_TRUNC:
++   case OP_SAT:
++   case OP_RCP:
++   case OP_RSQ:
++   case OP_LG2:
++   case OP_EX2:
++   case OP_SIN:
++   case OP_COS:
++   case OP_SQRT:
++   case OP_PRESIN:
++   case OP_PREEX2:
++   case OP_EXTBF:
++   case OP_INSBF:
++   case OP_BFIND:
++   case OP_POPCNT:
++      n.pinned = typeSizeof(i->dType) == 8 || typeSizeof(i->sType) == 8 || i->defExists(2);
++      break;
++   case OP_FMA:
++   case OP_MAD:
++      // a 32-bit immediate form writes the register it adds
++      n.pinned = typeSizeof(i->dType) == 8 || i->src(0).getFile() == FILE_IMMEDIATE ||
++                 i->src(1).getFile() == FILE_IMMEDIATE;
++      break;
++   case OP_RDSV:
++      if (!targ->isBarrierRequired(i))
++         n.fence = true; // the clock
++      n.pinned = false;
++      break;
++   case OP_LINTERP:
++   case OP_PINTERP:
++   case OP_PIXLD:
++   case OP_SHFL:
++   case OP_VOTE:
++   case OP_QUADOP:
++   case OP_AFETCH:
++      break;
++   case OP_TEX:
++   case OP_TXB:
++   case OP_TXL:
++   case OP_TXF:
++   case OP_TXQ:
++   case OP_TXD:
++   case OP_TXG:
++   case OP_TXLQ:
++   case OP_SULDB:
++   case OP_SULDP:
++      n.mrd = 1 << M_GLOBAL;
++      break;
++   case OP_SUSTB:
++   case OP_SUSTP:
++   case OP_SUREDB:
++   case OP_SUREDP:
++      n.mrd = n.mwr = 1 << M_GLOBAL;
++      break;
++   default:
++      n.fence = true;
++      break;
++   }
++
++   n.slow = targ->isBarrierRequired(i);
++   n.lat = n.slow ? slowLatency(i) : targ->getLatency(i);
++}
++
++void
++Scheduler::collect(BasicBlock *bb, std::vector<Node> &v) const
++{
++   v.clear();
++   for (Instruction *i = bb->getEntry(); i; i = i->next) {
++      v.push_back(Node());
++      collect(i, v.back());
++   }
++   pairUp(bb, v);
++}
++
++namespace {
++
++// A plain 32-bit move, predicated on a predicate register.
++bool
++isCondMove(const Instruction *i)
++{
++   if (i->op != OP_MOV || i->saturate || i->subOp || i->fixed || i->join || typeSizeof(i->dType) != 4 ||
++       (i->cc != CC_P && i->cc != CC_NOT_P) || !i->getPredicate() ||
++       i->getPredicate()->reg.file != FILE_PREDICATE || i->predSrc != 1 || i->srcExists(2) ||
++       i->defExists(1) || i->def(0).getFile() != FILE_GPR || i->src(0).mod || i->lanes != 0xf ||
++       i->getDef(0)->reg.size != 4)
++      return false;
++   switch (i->src(0).getFile()) {
++   case FILE_GPR: return i->getSrc(0)->reg.size == 4;
++   case FILE_IMMEDIATE: return true;
++   default: return false;
++   }
++}
++
++} // anonymous namespace
++
++// Both sides of a small branch that gave a register its value: (P) r = a and
++// (not P) r = b. The first one does not need what r held before, and where
++// SEL can read both the two are one.
++void
++Scheduler::pairUp(BasicBlock *bb, std::vector<Node> &v) const
++{
++   for (size_t k = 0; k < v.size(); ++k) {
++      Instruction *i = v[k].i;
++      if (v[k].fence || !v[k].cond || !isCondMove(i))
++         continue;
++      const int r = i->def(0).rep()->reg.data.id, p = i->getPredicate()->rep()->reg.data.id;
++      const int a = i->src(0).getFile() == FILE_GPR ? i->src(0).rep()->reg.data.id : -1;
++      bool keptA = true;
++      for (size_t j = k + 1; j < v.size() && !v[j].fence; ++j) {
++         Instruction *o = v[j].i;
++         if (v[j].cond && isCondMove(o) && o->def(0).rep()->reg.data.id == r) {
++            if (o->getPredicate()->rep()->reg.data.id != p || o->cc == i->cc)
++               break;
++            if (o->src(0).getFile() == FILE_GPR && o->src(0).rep()->reg.data.id == r)
++               break;
++            v[k].cond = false;
++            // SEL reads a register, then a register or a small number
++            Instruction *x = i, *y = o;
++            if (x->src(0).getFile() != FILE_GPR)
++               std::swap(x, y);
++            if (!keptA || x->src(0).getFile() != FILE_GPR)
++               break;
++            if (y->src(0).getFile() == FILE_IMMEDIATE) {
++               const int32_t n = y->getSrc(0)->reg.data.s32;
++               if (n < -0x80000 || n > 0x7ffff)
++                  break;
++            }
++            Value *sx = x->getSrc(0), *sy = y->getSrc(0), *pred = o->getPredicate();
++            const bool inverse = x->cc == CC_NOT_P;
++            o->setPredicate(CC_ALWAYS, NULL);
++            o->op = OP_SELP;
++            o->dType = o->sType = TYPE_U32;
++            o->setSrc(0, sx);
++            o->setSrc(1, sy);
++            o->setSrc(2, pred);
++            if (inverse)
++               o->src(2).mod = Modifier(NV50_IR_MOD_NOT);
++            collect(o, v[j]);
++            bb->remove(i);
++            v.erase(v.begin() + k);
++            --k;
++            break;
++         }
++         bool stop = (v[j].pwr >> p & 1) != 0;
++         for (size_t q = 0; q < v[j].ops.size(); ++q) {
++            const Opnd &x = v[j].ops[q];
++            if (x.reg <= r && r < x.reg + x.n)
++               stop = true;
++            if (x.def && x.reg <= a && a < x.reg + x.n)
++               keptA = false;
++         }
++         if (stop)
++            break;
++      }
++   }
++}
++
++// Joins to each block the ones after it that nothing else enters: what
++// FlatteningPass left without branches. The emptied blocks stay.
++void
++Scheduler::join()
++{
++   std::set<const BasicBlock *> entered;
++   for (int b = 0; b < func->bbCount; ++b)
++      for (Instruction *i = func->bbArray[b]->getEntry(); i; i = i->next)
++         if (i->asFlow() && i->op != OP_CALL && !i->asFlow()->builtin && i->asFlow()->target.bb)
++            entered.insert(i->asFlow()->target.bb);
++
++   for (int b = 0; b < func->bbCount; ++b) {
++      BasicBlock *head = func->bbArray[b];
++      if (!head->getExit())
++         continue;
++      int n = b + 1;
++      for (; n < func->bbCount; ++n) {
++         BasicBlock *bb = func->bbArray[n];
++         const Instruction *e = head->getExit();
++         if (entered.count(bb) || (e->asFlow() && !preFlow(e->op)) || e->terminator || e->exit || e->join ||
++             bb->getPhi())
++            break;
++         while (bb->getEntry()) {
++            Instruction *i = bb->getEntry();
++            bb->remove(i);
++            head->insertTail(i);
++         }
++      }
++      b = n - 1;
++   }
++}
++
++// The registers live at the end of each block, from what the instructions
++// name. A shader stage with outputs leaves them in registers at its end; a
++// called function's registers are not named.
++void
++Scheduler::liveness(std::vector<BitSet *> &out)
++{
++   const int n = func->bbCount;
++   std::vector<BitSet *> use(n), def(n), in(n);
++   std::vector<std::vector<int> > succ(n);
++   std::vector<bool> all(n, false);
++
++   for (int b = 0; b < n; ++b) {
++      BasicBlock *bb = func->bbArray[b];
++      use[b] = new BitSet(REGS, 1);
++      def[b] = new BitSet(REGS, 1);
++      in[b] = new BitSet(REGS, 1);
++      out[b] = new BitSet(REGS, 1);
++      std::vector<Node> v;
++      collect(bb, v);
++      for (size_t k = 0; k < v.size(); ++k) {
++         const Node &d = v[k];
++         const Instruction *i = d.i;
++         if (i->op == OP_CALL)
++            calls = true;
++         if (i->op == OP_CALL || ((i->op == OP_EXIT || i->op == OP_RET || i->exit) &&
++                                  prog->getType() != Program::TYPE_COMPUTE)) {
++            for (int r = 0; r < REGS; ++r)
++               if (!def[b]->test(r))
++                  use[b]->set(r);
++            all[b] = true;
++         }
++         for (int w = 0; w < 2; ++w)
++            for (size_t o = 0; o < d.ops.size(); ++o)
++               if (d.ops[o].def == (w == 1) || (w == 0 && d.cond))
++                  for (int r = d.ops[o].reg; r < d.ops[o].reg + d.ops[o].n; ++r) {
++                     if (w == 0) {
++                        if (!def[b]->test(r))
++                           use[b]->set(r);
++                     } else
++                     if (!d.cond) {
++                        def[b]->set(r);
++                     }
++                  }
++         const FlowInstruction *f = i->asFlow();
++         if (f && f->op != OP_CALL && f->target.bb)
++            for (int t = 0; t < n; ++t)
++               if (func->bbArray[t] == f->target.bb)
++                  succ[b].push_back(t);
++      }
++      if (b + 1 < n)
++         succ[b].push_back(b + 1);
++      for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next())
++         for (int t = 0; t < n; ++t)
++            if (&func->bbArray[t]->cfg == ei.getNode())
++               succ[b].push_back(t);
++   }
++   for (bool again = true; again;) {
++      again = false;
++      for (int b = n - 1; b >= 0; --b) {
++         for (size_t s = 0; s < succ[b].size(); ++s)
++            for (int r = 0; r < REGS; ++r)
++               if (in[succ[b][s]]->test(r) && !out[b]->test(r)) {
++                  out[b]->set(r);
++                  again = true;
++               }
++         for (int r = 0; r < REGS; ++r)
++            if (!in[b]->test(r) && (use[b]->test(r) || (out[b]->test(r) && !def[b]->test(r)))) {
++               in[b]->set(r);
++               again = true;
++            }
++      }
++   }
++   for (int b = 0; b < n; ++b) {
++      if (all[b])
++         for (int r = 0; r < REGS; ++r)
++            out[b]->set(r);
++      delete use[b];
++      delete def[b];
++      delete in[b];
++   }
++}
++
++struct Span
++{
++   int from, to;
++   bool operator<(const Span &o) const { return from != o.from ? from < o.from : to < o.to; }
++};
++
++// Spreads the values that live within the nodes over the registers below cap,
++// each as long as possible after what its register held before and before
++// what it holds next. At worst a value stays where it was.
++void
++Scheduler::rename(const BitSet &liveOut)
++{
++   struct Web
++   {
++      int reg, n;       // of its first definition
++      int parent;
++      bool pinned;
++      int align;
++      std::vector<int> start, end; // per register
++   };
++   std::vector<Web> webs;
++   std::vector<int> cur(REGS, -1);
++   const int last = (int)nodes.size();
++
++   struct Find
++   {
++      static int root(std::vector<Web> &w, int a)
++      {
++         while (w[a].parent != a)
++            a = w[a].parent = w[w[a].parent].parent;
++         return a;
++      }
++      static void unite(std::vector<Web> &w, int a, int b)
++      {
++         a = root(w, a);
++         b = root(w, b);
++         if (a != b)
++            w[b].parent = a;
++      }
++   };
++
++   for (int k = 0; k < last; ++k) {
++      Node &d = nodes[k];
++      for (int w = 0; w < 2; ++w) {
++         for (size_t o = 0; o < d.ops.size(); ++o) {
++            Opnd &p = d.ops[o];
++            if (p.def != (w == 1))
++               continue;
++            const int align = p.n >= 3 ? 4 : p.n;
++            if (p.def && !d.cond) {
++               Web x;
++               x.reg = p.reg;
++               x.n = p.n;
++               x.parent = (int)webs.size();
++               x.pinned = d.pinned;
++               x.align = align;
++               x.start.assign(p.n, k);
++               x.end.assign(p.n, k);
++               webs.push_back(x);
++               p.web = x.parent;
++               for (int r = p.reg; r < p.reg + p.n; ++r)
++                  cur[r] = p.web;
++               continue;
++            }
++            for (int r = p.reg; r < p.reg + p.n; ++r) {
++               if (cur[r] < 0) { // live from before
++                  Web x;
++                  x.reg = r;
++                  x.n = 1;
++                  x.parent = (int)webs.size();
++                  x.pinned = true;
++                  x.align = 1;
++                  x.start.assign(1, -1);
++                  x.end.assign(1, k);
++                  webs.push_back(x);
++                  cur[r] = x.parent;
++               }
++               Web &x = webs[cur[r]];
++               x.end[r - x.reg] = k;
++               x.align = MAX2(x.align, align);
++               x.pinned |= d.pinned;
++               if (p.web < 0)
++                  p.web = cur[r];
++               else
++                  Find::unite(webs, p.web, cur[r]);
++            }
++         }
++      }
++   }
++   for (int r = 0; r < REGS; ++r)
++      if (liveOut.test(r) && cur[r] >= 0) {
++         webs[cur[r]].pinned = true;
++         webs[cur[r]].end[r - webs[cur[r]].reg] = last;
++      }
++
++   const int nw = (int)webs.size();
++   std::vector<std::vector<int> > groups(nw);
++   for (int w = 0; w < nw; ++w)
++      groups[Find::root(webs, w)].push_back(w);
++
++   // what each register holds and when; a register live through the nodes
++   // that none of them names is busy throughout
++   std::vector<std::set<Span> > busy(REGS);
++   for (int w = 0; w < nw; ++w)
++      for (int u = 0; u < webs[w].n; ++u) {
++         Span s = { webs[w].start[u], webs[w].end[u] };
++         busy[webs[w].reg + u].insert(s);
++      }
++   for (int r = 0; r < REGS; ++r)
++      if (liveOut.test(r) && cur[r] < 0) {
++         Span s = { -1, last };
++         busy[r].insert(s);
++      }
++
++   std::vector<std::pair<int, int> > todo; // start, group
++   for (int g = 0; g < nw; ++g) {
++      int start = last;
++      for (size_t m = 0; m < groups[g].size(); ++m) {
++         const Web &x = webs[groups[g][m]];
++         if (x.pinned)
++            break;
++         for (int u = 0; u < x.n; ++u)
++            start = MIN2(start, x.start[u]);
++         if (m + 1 == groups[g].size())
++            todo.push_back(std::make_pair(start, g));
++      }
++   }
++   std::sort(todo.begin(), todo.end());
++
++   std::vector<int> shift(nw, 0);
++   const int FAR = 96; // instructions: no order gains from more
++   for (size_t t = 0; t < todo.size(); ++t) {
++      const int g = todo[t].second;
++      int align = 1, low = REGS, high = 0;
++      for (size_t m = 0; m < groups[g].size(); ++m) {
++         const Web &x = webs[groups[g][m]];
++         align = MAX2(align, x.align);
++         low = MIN2(low, x.reg);
++         high = MAX2(high, x.reg + x.n - 1);
++         for (int u = 0; u < x.n; ++u) {
++            Span s = { x.start[u], x.end[u] };
++            busy[x.reg + u].erase(s);
++         }
++      }
++      int best = 0, bestScore = -1;
++      for (int to = low % align; to + (high - low) < MAX2(cap, high + 1); to += align) {
++         const int d = to - low;
++         int score = FAR * 2;
++         for (size_t m = 0; m < groups[g].size() && score > bestScore; ++m) {
++            const Web &x = webs[groups[g][m]];
++            for (int u = 0; u < x.n && score > bestScore; ++u) {
++               const std::set<Span> &b = busy[x.reg + u + d];
++               Span s = { x.start[u], x.end[u] };
++               std::set<Span>::const_iterator it = b.lower_bound(s);
++               int before = FAR, after = FAR;
++               if (it != b.end()) {
++                  after = it->from - s.to;
++                  // a value written where another was last read at the same
++                  // instruction stays allowed only where the allocator put it
++                  if (after <= 0 && d)
++                     score = -1;
++               }
++               if (it != b.begin()) {
++                  --it;
++                  before = s.from - it->to;
++                  if (before <= 0 && d)
++                     score = -1;
++               }
++               score = MIN2(score, MIN2(MAX2(before, 0), FAR) + MIN2(MAX2(after, 0), FAR));
++            }
++         }
++         if (score > bestScore || (score == bestScore && score >= 0 && d == 0)) {
++            best = d;
++            bestScore = score;
++         }
++      }
++      for (size_t m = 0; m < groups[g].size(); ++m) {
++         const Web &x = webs[groups[g][m]];
++         for (int u = 0; u < x.n; ++u) {
++            Span s = { x.start[u], x.end[u] };
++            busy[x.reg + u + best].insert(s);
++         }
++      }
++      shift[g] = best;
++   }
++
++   for (int k = 0; k < last; ++k) {
++      Node &d = nodes[k];
++      for (size_t o = 0; o < d.ops.size(); ++o) {
++         Opnd &p = d.ops[o];
++         const int by = shift[Find::root(webs, p.web)];
++         if (!by)
++            continue;
++         p.reg += by;
++         const Value *old = p.def ? d.i->getDef(p.idx) : d.i->getSrc(p.idx);
++         LValue *v = new_LValue(func, FILE_GPR);
++         v->reg.size = old->reg.size;
++         v->reg.type = old->reg.type;
++         v->reg.data.id = p.reg;
++         if (p.def)
++            d.i->def(p.idx).set(v);
++         else
++            d.i->src(p.idx).set(v);
++         prog->maxGPR = MAX2(prog->maxGPR, p.reg + p.n - 1);
++      }
++   }
++}
++
++// List scheduling of nodes [from, to), none of them a fence: the one with the
++// longest way to the end first, among those whose operands are ready.
++void
++Scheduler::schedule(size_t from, size_t to, std::vector<int> &order) const
++{
++   const int n = (int)(to - from);
++   struct Edge
++   {
++      int to, lat;
++   };
++   std::vector<std::vector<Edge> > out(n);
++   std::vector<int> preds(n, 0);
++
++   struct Res
++   {
++      std::vector<int> readers;
++      int writer;
++      Res() : writer(-1) { }
++   };
++   std::vector<Res> res(REGS + 8 + FLAG + M_KINDS);
++
++   struct Dag
++   {
++      static void add(std::vector<std::vector<Edge> > &out, std::vector<int> &preds, int a, int b, int lat)
++      {
++         if (a == b)
++            return;
++         Edge e = { b, lat };
++         out[a].push_back(e);
++         ++preds[b];
++      }
++   };
++
++   for (int k = 0; k < n; ++k) {
++      const Node &d = nodes[from + k];
++      std::vector<std::pair<int, bool> > acc; // resource, written
++      for (size_t o = 0; o < d.ops.size(); ++o)
++         for (int r = d.ops[o].reg; r < d.ops[o].reg + d.ops[o].n; ++r)
++            acc.push_back(std::make_pair(r, d.ops[o].def));
++      for (int p = 0; p < 7; ++p) {
++         if (d.prd >> p & 1)
++            acc.push_back(std::make_pair(REGS + p, false));
++         if (d.pwr >> p & 1)
++            acc.push_back(std::make_pair(REGS + p, true));
++      }
++      if (d.crd)
++         acc.push_back(std::make_pair(REGS + 8, false));
++      if (d.cwr)
++         acc.push_back(std::make_pair(REGS + 8, true));
++      for (int w = 0; w < 2; ++w) {
++         for (size_t a = 0; a < acc.size(); ++a) {
++            if (acc[a].second != (w == 1))
++               continue;
++            Res &r = res[acc[a].first];
++            const bool pred = acc[a].first >= REGS && acc[a].first < REGS + 8;
++            if (r.writer >= 0) {
++               const Node &p = nodes[from + r.writer];
++               int lat = p.slow ? p.lat : pred ? 13 : p.lat;
++               if (w == 1 && !p.slow)
++                  lat = 1; // the same latency: in order is enough
++               Dag::add(out, preds, r.writer, k, lat);
++            }
++            if (w == 0) {
++               r.readers.push_back(k);
++               continue;
++            }
++            for (size_t q = 0; q < r.readers.size(); ++q) {
++               const Node &p = nodes[from + r.readers[q]];
++               Dag::add(out, preds, r.readers[q], k, p.slow ? 20 : 1);
++            }
++            r.readers.clear();
++            r.writer = k;
++         }
++      }
++      for (int m = 0; m < M_KINDS; ++m) {
++         Res &r = res[REGS + 8 + FLAG + m];
++         if (d.mwr >> m & 1) {
++            if (r.writer >= 0)
++               Dag::add(out, preds, r.writer, k, 1);
++            for (size_t q = 0; q < r.readers.size(); ++q)
++               Dag::add(out, preds, r.readers[q], k, 1);
++            r.readers.clear();
++            r.writer = k;
++         } else
++         if (d.mrd >> m & 1) {
++            if (r.writer >= 0)
++               Dag::add(out, preds, r.writer, k, 1);
++            r.readers.push_back(k);
++         }
++      }
++   }
++
++   std::vector<int> path(n, 0);
++   for (int k = n - 1; k >= 0; --k) {
++      const Node &d = nodes[from + k];
++      path[k] = d.slow && !d.i->defExists(0) ? 1 : d.lat;
++      for (size_t e = 0; e < out[k].size(); ++e)
++         path[k] = MAX2(path[k], out[k][e].lat + path[out[k][e].to]);
++   }
++
++   // waiting: by the clock they are ready; ready: by the longest path, then
++   // the order they had
++   typedef std::pair<int, int> Item;
++   std::priority_queue<Item, std::vector<Item>, std::greater<Item> > waiting;
++   std::priority_queue<Item> ready;
++   std::vector<int> at(n, 0);
++   int clock = 0;
++   for (int k = 0; k < n; ++k)
++      if (!preds[k])
++         waiting.push(Item(0, k));
++   while (!waiting.empty() || !ready.empty()) {
++      while (!waiting.empty() && waiting.top().first <= clock) {
++         const int k = waiting.top().second;
++         waiting.pop();
++         ready.push(Item(path[k], -k));
++      }
++      if (ready.empty()) {
++         clock = waiting.top().first;
++         continue;
++      }
++      const int k = -ready.top().second;
++      ready.pop();
++      order.push_back((int)from + k);
++      for (size_t e = 0; e < out[k].size(); ++e) {
++         const int t = out[k][e].to;
++         at[t] = MAX2(at[t], clock + out[k][e].lat);
++         if (!--preds[t])
++            waiting.push(Item(at[t], t));
++      }
++      ++clock;
++   }
++   assert((int)order.size() >= n);
++}
++
++void
++Scheduler::run()
++{
++   join();
++
++   std::vector<BitSet *> live(func->bbCount);
++   liveness(live);
++
++   for (int b = 0; b < func->bbCount; ++b) {
++      BasicBlock *bb = func->bbArray[b];
++      collect(bb, nodes);
++      if (nodes.size() >= 2) {
++         if (!calls)
++            rename(*live[b]);
++
++         std::vector<int> order;
++         for (size_t k = 0; k < nodes.size();) {
++            if (nodes[k].fence) {
++               order.push_back((int)k++);
++               continue;
++            }
++            size_t e = k;
++            while (e < nodes.size() && !nodes[e].fence)
++               ++e;
++            schedule(k, e, order);
++            k = e;
++         }
++         for (size_t k = 0; k < nodes.size(); ++k)
++            bb->remove(nodes[k].i);
++         for (size_t k = 0; k < order.size(); ++k)
++            bb->insertTail(nodes[order[k]].i);
++      }
++      bb->binSize = 8 * bb->getInsnCount();
++      delete live[b];
++   }
++
++   func->binSize = 0;
++   for (int b = 0; b < func->bbCount; ++b) {
++      func->bbArray[b]->binPos = func->binPos + func->binSize;
++      func->binSize += func->bbArray[b]->binSize;
++   }
++}
++
++} // anonymous namespace
++
++void
++o2nSchedule(Function *func, const TargetGM107 *targ, int regs)
++{
++   // The number of registers, in eights, sets how many threads the GPU keeps
++   // at once: no more than the shader has already, unless told to.
++   const int cap = MAX2((func->getProgram()->maxGPR + 8) & ~7, regs);
++   Scheduler(func, targ, MIN2(cap, 255)).run();
++}
++
++} // namespace nv50_ir
+diff --git a/mesa-imported/codegen/nv50_ir_o2n.h b/mesa-imported/codegen/nv50_ir_o2n.h
+new file mode 100644
+index 0000000..edb4aae
+--- /dev/null
++++ b/mesa-imported/codegen/nv50_ir_o2n.h
+@@ -0,0 +1,27 @@
++/* Ounce2NX addition: the passes of uam --o2n-fast (nv50_ir_o2n.cpp). */
++#ifndef __NV50_IR_O2N_H__
++#define __NV50_IR_O2N_H__
++
++namespace nv50_ir {
++
++class Function;
++class Instruction;
++class Program;
++class TargetGM107;
++
++// The optimization level --o2n-fast compiles with.
++enum { O2N_FAST_LEVEL = 4 };
++
++bool o2nFoldFlushes(Program *);
++
++// Both ways of a small branch without side effects computed, and the results
++// selected: for longer runs of code to schedule.
++bool o2nConvertIfs(Program *);
++
++// regs: registers it may use, at least (0: those the shader has, up to the
++// next multiple of 8).
++void o2nSchedule(Function *, const TargetGM107 *, int regs);
++
++} // namespace nv50_ir
++
++#endif
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..1c0e519 100644
+index f12f68f..a3b4e98 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
-@@ -22,8 +22,13 @@
+@@ -22,7 +22,13 @@
  
  #include "codegen/nv50_ir.h"
  #include "codegen/nv50_ir_target.h"
 +#include "codegen/nv50_ir_sched_gm107.h"
  #include "codegen/nv50_ir_build_util.h"
- 
++#include "codegen/nv50_ir_o2n.h"
++
 +#include <algorithm>
 +#include <unordered_map>
 +#include <vector>
-+
+ 
  extern "C" {
  #include "util/u_math.h"
- }
-@@ -241,6 +246,9 @@ LoadPropagation::checkSwapSrc01(Instruction *insn)
+@@ -241,6 +247,9 @@ LoadPropagation::checkSwapSrc01(Instruction *insn)
     if (insn->op == OP_SLCT)
        insn->asCmp()->setCond = inverseCondCode(insn->asCmp()->setCond);
     else
@@ -1230,7 +3480,19 @@ index f12f68f..1c0e519 100644
     if (insn->op == OP_SUB) {
        insn->src(0).mod = insn->src(0).mod ^ Modifier(NV50_IR_MOD_NEG);
        insn->src(1).mod = insn->src(1).mod ^ Modifier(NV50_IR_MOD_NEG);
-@@ -396,10 +404,246 @@ ConstantFolding::foldAll(Program *prog)
+@@ -337,6 +346,11 @@ IndirectPropagation::visit(BasicBlock *bb)
+             i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+             i->src(s).get()->reg.data.offset -= imm.reg.data.u32;
+          } else if (insn->op == OP_MOV) {
++            /* A raw global address must remain a register operand: its
++             * high word cannot be folded into the symbol's 32-bit offset,
++             * and LDG/STG use the register width to select 64-bit addressing. */
++            if (i->src(s).getFile() == FILE_MEMORY_GLOBAL)
++               continue;
+             if (!insn->src(0).getImmediate(imm) ||
+                 !targ->insnCanLoadOffset(i, s, imm.reg.data.s32))
+                continue;
+@@ -396,10 +410,246 @@ ConstantFolding::foldAll(Program *prog)
        foldCount = 0;
        if (!run(prog))
           return false;
@@ -1478,7 +3740,7 @@ index f12f68f..1c0e519 100644
  bool
  ConstantFolding::visit(BasicBlock *bb)
  {
-@@ -410,6 +654,11 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -410,6 +660,11 @@ ConstantFolding::visit(BasicBlock *bb)
        if (i->op == OP_MOV || i->op == OP_CALL)
           continue;
  
@@ -1490,7 +3752,7 @@ index f12f68f..1c0e519 100644
        ImmediateValue src0, src1, src2;
  
        if (i->srcExists(2) &&
-@@ -436,6 +685,58 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -436,6 +691,58 @@ ConstantFolding::visit(BasicBlock *bb)
     return true;
  }
  
@@ -1549,7 +3811,7 @@ index f12f68f..1c0e519 100644
  CmpInstruction *
  ConstantFolding::findOriginForTestWithZero(Value *value)
  {
-@@ -979,21 +1280,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
+@@ -979,21 +1286,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
     }
  
     //a * (2^shl + 1) -> a << shl + a
@@ -1580,7 +3842,7 @@ index f12f68f..1c0e519 100644
           insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
  
        if (c)
-@@ -1097,7 +1404,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1097,7 +1410,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = 0;
           i->setSrc(1, NULL);
        } else
@@ -1594,7 +3856,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           i->op = OP_ADD;
-@@ -1131,8 +1443,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1131,8 +1449,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
           if (i->op != OP_CVT)
              i->src(0).mod = 0;
        } else
@@ -1608,7 +3870,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           if (s == 0) {
-@@ -1315,9 +1631,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1315,9 +1637,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
         */
        CmpInstruction *si = findOriginForTestWithZero(i->getSrc(t));
        CondCode cc, ccZ;
@@ -1653,7 +3915,7 @@ index f12f68f..1c0e519 100644
        ccZ = (CondCode)((unsigned int)i->asCmp()->setCond & ~CC_U);
        // We do everything assuming var (cmp) 0, reverse the condition if 0 is
        // first.
-@@ -1337,8 +1688,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1337,8 +1694,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
        switch (ccZ) {
        case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
        case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -1669,7 +3931,16 @@ index f12f68f..1c0e519 100644
        case CC_GT: break; // bool > 0 -- bool
        case CC_NE: break; // bool != 0 -- bool
        default:
-@@ -1374,6 +1730,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1355,6 +1717,8 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+       if (si->srcExists(2))
+          i->setSrc(2, si->src(2));
+       i->sType = si->sType;
++      // Ounce2NX change: set by o2nFoldFlushes (uam --o2n-fast) only
++      i->ftz = si->ftz;
+    }
+       break;
+ 
+@@ -1374,6 +1738,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = i->src(t).mod;
           }
           i->setSrc(1, NULL);
@@ -1692,7 +3963,7 @@ index f12f68f..1c0e519 100644
        } else if (src->asCmp()) {
           CmpInstruction *cmp = src->asCmp();
           if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
-@@ -1761,6 +2133,9 @@ private:
+@@ -1761,6 +2141,9 @@ private:
     bool handleADD(Instruction *);
     bool tryADDToMADOrSAD(Instruction *, operation toOp);
     void handleMINMAX(Instruction *);
@@ -1702,7 +3973,18 @@ index f12f68f..1c0e519 100644
     void handleRCP(Instruction *);
     void handleSLCT(Instruction *);
     void handleLOGOP(Instruction *);
-@@ -1933,6 +2308,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
+@@ -1772,6 +2155,10 @@ private:
+    void handleEXTBF_RDSV(Instruction *);
+ 
+    BuildUtil bld;
++
++public: // Ounce2NX change: a second run that only joins comparisons
++   AlgebraicOpt() : o2nNoFuse(false) { }
++   bool o2nNoFuse;
+ };
+ 
+ void
+@@ -1933,6 +2320,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
     }
  }
  
@@ -1873,7 +4155,24 @@ index f12f68f..1c0e519 100644
  // rcp(rcp(a)) = a
  // rcp(sqrt(a)) = rsq(a)
  void
-@@ -2337,7 +2876,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2325,6 +2876,16 @@ AlgebraicOpt::visit(BasicBlock *bb)
+    Instruction *next;
+    for (Instruction *i = bb->getEntry(); i; i = next) {
+       next = i->next;
++      // Ounce2NX change: the second run (uam --o2n-fast) comes after
++      // ModifierFolding, and what is below takes the sources' modifiers for
++      // none: AND(SET, NOT SET) would lose its NOT. It only joins the
++      // comparisons that O2nIfConvert brought together.
++      if (o2nNoFuse) {
++         if ((i->op == OP_AND || i->op == OP_OR || i->op == OP_XOR) &&
++             !i->src(0).mod && !i->src(1).mod && !i->getPredicate())
++            handleLOGOP(i);
++         continue;
++      }
+       switch (i->op) {
+       case OP_ABS:
+          handleABS(i);
+@@ -2337,7 +2898,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
           break;
        case OP_MIN:
        case OP_MAX:
@@ -1884,7 +4183,7 @@ index f12f68f..1c0e519 100644
           break;
        case OP_SLCT:
           handleSLCT(i);
-@@ -2348,6 +2889,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2348,6 +2911,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
           handleLOGOP(i);
           break;
        case OP_CVT:
@@ -1893,7 +4192,7 @@ index f12f68f..1c0e519 100644
           handleCVT_NEG(i);
           handleCVT_CVT(i);
           if (prog->getTarget()->isOpSupported(OP_EXTBF, TYPE_U32))
-@@ -2721,6 +3264,47 @@ MemoryOpt::reset()
+@@ -2721,6 +3286,47 @@ MemoryOpt::reset()
     }
  }
  
@@ -1941,7 +4240,7 @@ index f12f68f..1c0e519 100644
  bool
  MemoryOpt::combineLd(Record *rec, Instruction *ld)
  {
-@@ -2731,7 +3315,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2731,7 +3337,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     int size = sizeRc + sizeLd;
     int d, j;
  
@@ -1960,7 +4259,7 @@ index f12f68f..1c0e519 100644
         isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
        return false;
     // no unaligned loads
-@@ -2741,6 +3335,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2741,6 +3357,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     // for compute indirect loads are not guaranteed to be aligned
     if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
        return false;
@@ -1978,7 +4277,7 @@ index f12f68f..1c0e519 100644
  
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
  
-@@ -3606,7 +4211,7 @@ PostRaLoadPropagation::visit(Instruction *i)
+@@ -3606,7 +4233,7 @@ PostRaLoadPropagation::visit(Instruction *i)
  
  // =============================================================================
  
@@ -1987,7 +4286,7 @@ index f12f68f..1c0e519 100644
  class LocalCSE : public Pass
  {
  private:
-@@ -3614,7 +4219,10 @@ private:
+@@ -3614,7 +4241,10 @@ private:
  
     inline bool tryReplace(Instruction **, Instruction *);
  
@@ -1999,7 +4298,7 @@ index f12f68f..1c0e519 100644
  };
  
  class GlobalCSE : public Pass
-@@ -3623,58 +4231,223 @@ private:
+@@ -3623,58 +4253,223 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -2077,9 +4376,12 @@ index f12f68f..1c0e519 100644
     return true;
  }
  
+-bool
+-Instruction::isResultEqual(const Instruction *that) const
 +void
 +PredicateCSE::search(BasicBlock *bb)
-+{
+ {
+-   unsigned int d, s;
 +   const size_t base = avail.size();
 +   Instruction *next;
 +   for (Instruction *i = bb->getEntry(); i; i = next) {
@@ -2104,11 +4406,9 @@ index f12f68f..1c0e519 100644
 +   avail.resize(base);
 +}
 +
- bool
--Instruction::isResultEqual(const Instruction *that) const
++bool
 +PredicateCSE::visit(Function *fn)
- {
--   unsigned int d, s;
++{
 +   if (!fn->domTree || !fn->domTree->getRoot())
 +      return true;
 +   avail.clear();
@@ -2263,7 +4563,7 @@ index f12f68f..1c0e519 100644
  
     // NOTE: location of discard only affects tex with liveOnly and quadops
     if (!this->defExists(0) && this->op != OP_DISCARD)
-@@ -3780,6 +4553,38 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
+@@ -3780,6 +4575,38 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
     return true;
  }
  
@@ -2302,7 +4602,7 @@ index f12f68f..1c0e519 100644
  bool
  LocalCSE::visit(BasicBlock *bb)
  {
-@@ -3801,16 +4606,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3801,16 +4628,17 @@ LocalCSE::visit(BasicBlock *bb)
  
           next = ir->next;
  
@@ -2325,7 +4625,7 @@ index f12f68f..1c0e519 100644
           if (src) {
              for (Value::UseIterator it = src->uses.begin();
                   it != src->uses.end(); ++it) {
-@@ -3820,21 +4626,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3820,21 +4648,17 @@ LocalCSE::visit(BasicBlock *bb)
                       break;
              }
           } else {
@@ -2354,7 +4654,7 @@ index f12f68f..1c0e519 100644
  
     } while (replaced);
  
-@@ -3843,6 +4645,573 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3843,6 +4667,573 @@ LocalCSE::visit(BasicBlock *bb)
  
  // =============================================================================
  
@@ -2928,7 +5228,7 @@ index f12f68f..1c0e519 100644
  // Remove computations of unused values.
  class DeadCodeElim : public Pass
  {
-@@ -4007,13 +5376,77 @@ private:
+@@ -4007,13 +5398,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -3006,7 +5306,7 @@ index f12f68f..1c0e519 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +5461,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +5483,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
  
@@ -3018,7 +5318,7 @@ index f12f68f..1c0e519 100644
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
  
-@@ -4036,7 +5474,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4036,7 +5496,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
  
@@ -3030,8 +5330,13 @@ index f12f68f..1c0e519 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4063,18 +5504,24 @@ Program::optimizeSSA(int level)
+@@ -4061,20 +5524,45 @@ PostRADualIssue::visit(BasicBlock *bb)
+ bool
+ Program::optimizeSSA(int level)
  {
++   // Ounce2NX change: uam --o2n-fast
++   if (level >= O2N_FAST_LEVEL && !o2nFoldFlushes(this))
++      return false;
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
 +   RUN_PASS(2, BranchToSelect, run);
@@ -3041,6 +5346,22 @@ index f12f68f..1c0e519 100644
     RUN_PASS(1, LocalCSE, run);
     RUN_PASS(2, AlgebraicOpt, run);
     RUN_PASS(2, ModifierFolding, run); // before load propagation -> less checks
++   // Ounce2NX change: uam --o2n-fast. After the passes that fuse ADD(MUL),
++   // which look at what is in one block: the same ones are fused as without it.
++   if (level >= O2N_FAST_LEVEL) {
++      DeadCodeElim dce;
++      dce.buryAll(this);
++      if (!o2nConvertIfs(this))
++         return false;
++      dce.buryAll(this);
++      RUN_PASS(2, GlobalCSE, run);
++      RUN_PASS(1, LocalCSE, run);
++      AlgebraicOpt pass;
++      pass.o2nNoFuse = true;
++      if (!pass.run(this))
++         return false;
++      RUN_PASS(2, ModifierFolding, run);
++   }
     RUN_PASS(1, ConstantFolding, foldAll);
 +   RUN_PASS(1, CopyPropagation, run);
     RUN_PASS(0, Split64BitOpPreRA, run);
@@ -3055,11 +5376,15 @@ index f12f68f..1c0e519 100644
     RUN_PASS(0, DeadCodeElim, buryAll);
  
     return true;
-@@ -4085,6 +5532,7 @@ Program::optimizePostRA(int level)
+@@ -4085,6 +5573,11 @@ Program::optimizePostRA(int level)
  {
     RUN_PASS(2, FlatteningPass, run);
     RUN_PASS(2, PostRaLoadPropagation, run);
-+   RUN_PASS(2, PostRASched, run);
++   // Ounce2NX change: uam --o2n-fast orders the code itself, when it is
++   // emitted (o2nSchedule).
++   if (level < O2N_FAST_LEVEL) {
++      RUN_PASS(2, PostRASched, run);
++   }
     RUN_PASS(2, PostRADualIssue, run);
  
     return true;
@@ -5881,6 +8206,81 @@ index d6d5da7..06e0da1 100644
  class MemoryPool
  {
  private:
+diff --git a/mesa-imported/glsl/ast_function.cpp b/mesa-imported/glsl/ast_function.cpp
+index 2be7a8c..3de176a 100644
+--- a/mesa-imported/glsl/ast_function.cpp
++++ b/mesa-imported/glsl/ast_function.cpp
+@@ -612,7 +612,7 @@ generate_call(exec_list *instructions, ir_function_signature *sig,
+    ir_call *call = new(ctx) ir_call(sig, deref,
+                                     actual_parameters, sub_var, array_idx);
+    instructions->push_tail(call);
+-   if (sig->is_builtin()) {
++   if (sig->is_builtin() && !sig->is_intrinsic()) {
+       /* inline immediately */
+       call->generate_inline(call);
+       call->remove();
+diff --git a/mesa-imported/glsl/builtin_functions.cpp b/mesa-imported/glsl/builtin_functions.cpp
+index 0f747b9..5563757 100644
+--- a/mesa-imported/glsl/builtin_functions.cpp
++++ b/mesa-imported/glsl/builtin_functions.cpp
+@@ -1048,6 +1048,8 @@ private:
+       const char *intrinsic_name,
+       builtin_available_predicate avail);
+ 
++   ir_function_signature *_o2n_global_intrinsic(ir_intrinsic_id id,
++                                                  const glsl_type *type, unsigned values);
+    ir_function_signature *_shader_clock_intrinsic(builtin_available_predicate avail,
+                                                   const glsl_type *type);
+    ir_function_signature *_shader_clock(builtin_available_predicate avail,
+@@ -1165,6 +1167,22 @@ builtin_builder::create_shader()
+ void
+ builtin_builder::create_intrinsics()
+ {
++   add_function("o2nGlobalLoad", _o2n_global_intrinsic(ir_intrinsic_o2n_global_load, glsl_type::uint_type, 0), NULL);
++   add_function("o2nGlobalLoad2", _o2n_global_intrinsic(ir_intrinsic_o2n_global_load, glsl_type::uvec2_type, 0), NULL);
++   add_function("o2nGlobalLoad3", _o2n_global_intrinsic(ir_intrinsic_o2n_global_load, glsl_type::uvec3_type, 0), NULL);
++   add_function("o2nGlobalLoad4", _o2n_global_intrinsic(ir_intrinsic_o2n_global_load, glsl_type::uvec4_type, 0), NULL);
++   add_function("o2nGlobalStore", _o2n_global_intrinsic(ir_intrinsic_o2n_global_store, glsl_type::void_type, 1), NULL);
++   add_function("o2nGlobalAtomicAdd", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_add, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicAnd", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_and, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicOr", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_or, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicXor", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_xor, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicMinU", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_min, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicMaxU", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_max, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicMinS", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_min, glsl_type::int_type, 1), NULL);
++   add_function("o2nGlobalAtomicMaxS", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_max, glsl_type::int_type, 1), NULL);
++   add_function("o2nGlobalAtomicExchange", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_exchange, glsl_type::uint_type, 1), NULL);
++   add_function("o2nGlobalAtomicCompSwap", _o2n_global_intrinsic(ir_intrinsic_o2n_global_atomic_comp_swap, glsl_type::uint_type, 2), NULL);
++
+    add_function("__intrinsic_atomic_read",
+                 _atomic_counter_intrinsic(shader_atomic_counters,
+                                           ir_intrinsic_atomic_counter_read),
+@@ -6387,6 +6405,25 @@ builtin_builder::_invocation_interlock(const char *intrinsic_name,
+    return sig;
+ }
+ 
++/* Ounce2NX-only builtins; uvec2 is {address low, address high}. */
++ir_function_signature *
++builtin_builder::_o2n_global_intrinsic(ir_intrinsic_id id, const glsl_type *type, unsigned values)
++{
++   ir_variable *address = in_var(glsl_type::uvec2_type, "address");
++   const glsl_type *value_type = type == glsl_type::int_type ? type : glsl_type::uint_type;
++   ir_function_signature *sig;
++   if (values == 0) {
++      sig = new_sig(type, always_available, 1, address);
++   } else if (values == 1) {
++      sig = new_sig(type, always_available, 2, address, in_var(value_type, "value"));
++   } else {
++      sig = new_sig(type, always_available, 3, address,
++                    in_var(value_type, "compare"), in_var(value_type, "value"));
++   }
++   sig->intrinsic_id = id;
++   return sig;
++}
++
+ ir_function_signature *
+ builtin_builder::_shader_clock_intrinsic(builtin_available_predicate avail,
+                                          const glsl_type *type)
 diff --git a/mesa-imported/glsl/glsl_parser_extras.cpp b/mesa-imported/glsl/glsl_parser_extras.cpp
 index 575e896..8454950 100644
 --- a/mesa-imported/glsl/glsl_parser_extras.cpp
@@ -5944,6 +8344,54 @@ index 575e896..8454950 100644
           while (loop_progress) {
              loop_progress = false;
              loop_progress |= do_constant_propagation(ir);
+diff --git a/mesa-imported/glsl/ir.h b/mesa-imported/glsl/ir.h
+index 8b32ed8..821816f 100644
+--- a/mesa-imported/glsl/ir.h
++++ b/mesa-imported/glsl/ir.h
+@@ -1153,6 +1153,18 @@ enum ir_intrinsic_id {
+    ir_intrinsic_shared_atomic_max = MAKE_INTRINSIC_FOR_TYPE(atomic_max, shared),
+    ir_intrinsic_shared_atomic_exchange = MAKE_INTRINSIC_FOR_TYPE(atomic_exchange, shared),
+    ir_intrinsic_shared_atomic_comp_swap = MAKE_INTRINSIC_FOR_TYPE(atomic_comp_swap, shared),
++
++   /* Ounce2NX: raw 64-bit GPU addresses, after the runtime's pool lookup. */
++   ir_intrinsic_o2n_global_load,
++   ir_intrinsic_o2n_global_store,
++   ir_intrinsic_o2n_global_atomic_add,
++   ir_intrinsic_o2n_global_atomic_and,
++   ir_intrinsic_o2n_global_atomic_or,
++   ir_intrinsic_o2n_global_atomic_xor,
++   ir_intrinsic_o2n_global_atomic_min,
++   ir_intrinsic_o2n_global_atomic_max,
++   ir_intrinsic_o2n_global_atomic_exchange,
++   ir_intrinsic_o2n_global_atomic_comp_swap,
+ };
+ 
+ /*@{*/
+diff --git a/mesa-imported/glsl/ir_clone.cpp b/mesa-imported/glsl/ir_clone.cpp
+index c492fdb..98102a0 100644
+--- a/mesa-imported/glsl/ir_clone.cpp
++++ b/mesa-imported/glsl/ir_clone.cpp
+@@ -315,6 +315,7 @@ ir_function_signature::clone_prototype(void *mem_ctx, struct hash_table *ht) con
+ 
+    copy->is_defined = false;
+    copy->builtin_avail = this->builtin_avail;
++   copy->intrinsic_id = this->intrinsic_id;
+    copy->origin = this;
+ 
+    /* Clone the parameter list, but NOT the body.
+diff --git a/mesa-imported/glsl/ir_function_can_inline.cpp b/mesa-imported/glsl/ir_function_can_inline.cpp
+index 3b1d15f..e65c385 100644
+--- a/mesa-imported/glsl/ir_function_can_inline.cpp
++++ b/mesa-imported/glsl/ir_function_can_inline.cpp
+@@ -59,7 +59,7 @@ can_inline(ir_call *call)
+ {
+    ir_function_can_inline_visitor v;
+    const ir_function_signature *callee = call->callee;
+-   if (!callee->is_defined)
++   if (callee->is_intrinsic() || !callee->is_defined)
+       return false;
+ 
+    v.run((exec_list *) &callee->body);
 diff --git a/mesa-imported/glsl/ir_optimization.h b/mesa-imported/glsl/ir_optimization.h
 index ef68b93..f4e4eb7 100644
 --- a/mesa-imported/glsl/ir_optimization.h
@@ -6039,7 +8487,7 @@ index 2e90b65..b3b6a9d 100644
  }
  
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..27a4455 100644
+index 8ee1094..c8b14a4 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
@@ -6090,7 +8538,23 @@ index 8ee1094..27a4455 100644
  #define PROGRAM_ANY_CONST ((1 << PROGRAM_STATE_VAR) |    \
                             (1 << PROGRAM_CONSTANT) |     \
                             (1 << PROGRAM_UNIFORM))
-@@ -1642,27 +1676,15 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -341,6 +375,7 @@ public:
+    bool have_sqrt;
+    bool have_fma;
+    bool use_shared_memory;
++   bool use_global_memory;
+    bool has_tex_txf_lz;
+    bool precise;
+    bool need_uarl;
+@@ -393,6 +428,7 @@ public:
+ 
+    void visit_atomic_counter_intrinsic(ir_call *);
+    void visit_ssbo_intrinsic(ir_call *);
++   void visit_o2n_global_intrinsic(ir_call *);
+    void visit_membar_intrinsic(ir_call *);
+    void visit_shared_intrinsic(ir_call *);
+    void visit_image_intrinsic(ir_call *);
+@@ -1642,27 +1678,15 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
     case ir_unop_dFdy_coarse:
     case ir_unop_dFdy_fine:
     {
@@ -6125,7 +8589,7 @@ index 8ee1094..27a4455 100644
        break;
     }
  
-@@ -2133,6 +2155,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -2133,6 +2157,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           ir_constant *const_offset_ir = ir->operands[1]->as_constant();
           unsigned const_offset = const_offset_ir ?
              const_offset_ir->value.u[0] : 0;
@@ -6140,7 +8604,7 @@ index 8ee1094..27a4455 100644
           unsigned const_block = const_uniform_block ?
              const_uniform_block->value.u[0] + 1 : 1;
           st_src_reg index_reg = get_temp(glsl_type::uint_type);
-@@ -2198,6 +2228,21 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -2198,6 +2230,21 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           }
           cbuf.has_index2 = true;
  
@@ -6162,7 +8626,7 @@ index 8ee1094..27a4455 100644
           cbuf.swizzle = swizzle_for_size(ir->type->vector_elements);
           if (glsl_base_type_is_64bit(cbuf.type))
              cbuf.swizzle += MAKE_SWIZZLE4(const_offset % 16 / 8,
-@@ -2262,29 +2307,13 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -2262,29 +2309,13 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
     case ir_unop_interpolate_at_centroid:
        emit_asm(ir, TGSI_OPCODE_INTERP_CENTROID, result_dst, op[0]);
        break;
@@ -6198,7 +8662,106 @@ index 8ee1094..27a4455 100644
     case ir_binop_interpolate_at_sample:
        emit_asm(ir, TGSI_OPCODE_INTERP_SAMPLE, result_dst, op[0], op[1]);
        break;
-@@ -5147,6 +5176,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -3590,6 +3621,58 @@ glsl_to_tgsi_visitor::visit_atomic_counter_intrinsic(ir_call *ir)
+    inst->resource = resource;
+ }
+ 
++/* Keep both 32-bit address words all the way to nv50's raw global ops. */
++void
++glsl_to_tgsi_visitor::visit_o2n_global_intrinsic(ir_call *ir)
++{
++   exec_node *param = ir->actual_parameters.get_head();
++   ((ir_instruction *)param)->as_rvalue()->accept(this);
++   st_src_reg address = this->result;
++   st_dst_reg dst = undef_dst;
++   if (ir->return_deref) {
++      ir->return_deref->accept(this);
++      dst = st_dst_reg(this->result);
++      dst.writemask = (1 << ir->return_deref->type->vector_elements) - 1;
++   }
++   enum ir_intrinsic_id id = ir->callee->intrinsic_id;
++   glsl_to_tgsi_instruction *inst;
++   if (id == ir_intrinsic_o2n_global_load) {
++      inst = emit_asm(ir, TGSI_OPCODE_LOAD, dst, address);
++   } else {
++      param = param->get_next();
++      ((ir_instruction *)param)->as_rvalue()->accept(this);
++      st_src_reg value = this->result, other = undef_src;
++      if (id == ir_intrinsic_o2n_global_store) {
++         dst.type = value.type;
++         dst.writemask = WRITEMASK_X;
++         inst = emit_asm(ir, TGSI_OPCODE_STORE, dst, address, value);
++      } else {
++         enum tgsi_opcode op;
++         switch (id) {
++         case ir_intrinsic_o2n_global_atomic_add: op = TGSI_OPCODE_ATOMUADD; break;
++         case ir_intrinsic_o2n_global_atomic_and: op = TGSI_OPCODE_ATOMAND; break;
++         case ir_intrinsic_o2n_global_atomic_or: op = TGSI_OPCODE_ATOMOR; break;
++         case ir_intrinsic_o2n_global_atomic_xor: op = TGSI_OPCODE_ATOMXOR; break;
++         case ir_intrinsic_o2n_global_atomic_min:
++            op = dst.type == GLSL_TYPE_INT ? TGSI_OPCODE_ATOMIMIN : TGSI_OPCODE_ATOMUMIN; break;
++         case ir_intrinsic_o2n_global_atomic_max:
++            op = dst.type == GLSL_TYPE_INT ? TGSI_OPCODE_ATOMIMAX : TGSI_OPCODE_ATOMUMAX; break;
++         case ir_intrinsic_o2n_global_atomic_exchange: op = TGSI_OPCODE_ATOMXCHG; break;
++         case ir_intrinsic_o2n_global_atomic_comp_swap:
++            op = TGSI_OPCODE_ATOMCAS;
++            param = param->get_next();
++            ((ir_instruction *)param)->as_rvalue()->accept(this);
++            other = this->result;
++            break;
++         default: unreachable("not an Ounce2NX global intrinsic");
++         }
++         inst = emit_asm(ir, op, dst, address, value, other);
++      }
++   }
++   /* PROGRAM_MEMORY index 0 is shared memory, 1 is raw global memory. */
++   inst->resource = st_src_reg(PROGRAM_MEMORY, 1, GLSL_TYPE_UINT);
++}
++
+ void
+ glsl_to_tgsi_visitor::visit_ssbo_intrinsic(ir_call *ir)
+ {
+@@ -4083,6 +4166,19 @@ glsl_to_tgsi_visitor::visit(ir_call *ir)
+       visit_atomic_counter_intrinsic(ir);
+       return;
+ 
++   case ir_intrinsic_o2n_global_load:
++   case ir_intrinsic_o2n_global_store:
++   case ir_intrinsic_o2n_global_atomic_add:
++   case ir_intrinsic_o2n_global_atomic_and:
++   case ir_intrinsic_o2n_global_atomic_or:
++   case ir_intrinsic_o2n_global_atomic_xor:
++   case ir_intrinsic_o2n_global_atomic_min:
++   case ir_intrinsic_o2n_global_atomic_max:
++   case ir_intrinsic_o2n_global_atomic_exchange:
++   case ir_intrinsic_o2n_global_atomic_comp_swap:
++      visit_o2n_global_intrinsic(ir);
++      return;
++
+    case ir_intrinsic_ssbo_load:
+    case ir_intrinsic_ssbo_store:
+    case ir_intrinsic_ssbo_atomic_add:
+@@ -4762,6 +4858,7 @@ glsl_to_tgsi_visitor::glsl_to_tgsi_visitor()
+    have_sqrt = false;
+    have_fma = false;
+    use_shared_memory = false;
++   use_global_memory = false;
+    has_tex_txf_lz = false;
+    variables = NULL;
+ }
+@@ -4821,7 +4918,10 @@ count_resources(glsl_to_tgsi_visitor *v, gl_program *prog)
+                 is_resource_instruction(inst->op) ||
+                 inst->op == TGSI_OPCODE_STORE)) {
+          if (inst->resource.file == PROGRAM_MEMORY) {
+-            v->use_shared_memory = true;
++            if (inst->resource.index == 1)
++               v->use_global_memory = true;
++            else
++               v->use_shared_memory = true;
+          } else if (inst->resource.file == PROGRAM_IMAGE) {
+             for (int i = 0; i < inst->sampler_array_size; i++) {
+                unsigned idx = inst->sampler_base + i;
+@@ -5147,6 +5247,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
     int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
  
@@ -6232,7 +8795,7 @@ index 8ee1094..27a4455 100644
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
               || inst->dst[0].index < this->next_temp);
-@@ -5215,7 +5271,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5215,7 +5342,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
        case TGSI_OPCODE_BGNLOOP:
        case TGSI_OPCODE_ENDLOOP:
           /* End of a basic block, clear the ACP entirely. */
@@ -6241,7 +8804,7 @@ index 8ee1094..27a4455 100644
           break;
  
        case TGSI_OPCODE_IF:
-@@ -5228,14 +5284,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5228,14 +5355,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
           /* Clear all channels written inside the block from the ACP, but
            * leaving those that were not touched.
            */
@@ -6261,7 +8824,7 @@ index 8ee1094..27a4455 100644
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
              --level;
-@@ -5250,7 +5304,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5250,7 +5375,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 /* Any temporary might be written, so no copy propagation
                  * across this instruction.
                  */
@@ -6270,7 +8833,7 @@ index 8ee1094..27a4455 100644
              } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                         inst->dst[d].reladdr) {
                 /* Any output might be written, so no copy propagation
-@@ -5276,19 +5330,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5276,19 +5401,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 }
  
                 /* Clear where it's used as src. */
@@ -6304,7 +8867,7 @@ index 8ee1094..27a4455 100644
                 }
              }
           }
-@@ -5310,10 +5368,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5310,10 +5439,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
            !inst->src[0].reladdr2 &&
            !inst->src[0].negate &&
            !inst->src[0].abs) {
@@ -6321,7 +8884,7 @@ index 8ee1094..27a4455 100644
              }
           }
        }
-@@ -5358,6 +5422,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5358,6 +5493,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
     int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
     int removed = 0;
@@ -6333,7 +8896,7 @@ index 8ee1094..27a4455 100644
  
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
-@@ -5384,13 +5453,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5384,13 +5524,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           /* Promote the recorded level of all channels written inside the
            * preceding if or else block to the level above the if/else block.
            */
@@ -6365,7 +8928,7 @@ index 8ee1094..27a4455 100644
              }
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
-@@ -5400,6 +5481,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5400,6 +5552,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
        case TGSI_OPCODE_IF:
        case TGSI_OPCODE_UIF:
           ++level;
@@ -6374,7 +8937,7 @@ index 8ee1094..27a4455 100644
           /* fallthrough to default case to mark the condition as read */
        default:
           /* Continuing the block, clear any channels from the write array that
-@@ -5488,6 +5571,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5488,6 +5642,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                    }
                    writes[4 * inst->dst[i].index + c] = inst;
                    write_level[4 * inst->dst[i].index + c] = level;
@@ -6383,7 +8946,42 @@ index 8ee1094..27a4455 100644
                 }
              }
           }
-@@ -7258,6 +7343,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+@@ -5802,6 +5958,7 @@ struct st_translate {
+    struct ureg_src systemValues[SYSTEM_VALUE_MAX];
+    struct ureg_src hw_atomics[PIPE_MAX_HW_ATOMIC_BUFFERS];
+    struct ureg_src shared_memory;
++   struct ureg_src global_memory;
+    unsigned *array_sizes;
+    struct inout_decl *input_decls;
+    unsigned num_input_decls;
+@@ -6307,7 +6464,7 @@ compile_tgsi_instruction(struct st_translate *t,
+          src[i + 1] = src[i];
+       num_src++;
+       if (inst->resource.file == PROGRAM_MEMORY) {
+-         src[0] = t->shared_memory;
++         src[0] = inst->resource.index == 1 ? t->global_memory : t->shared_memory;
+       } else if (inst->resource.file == PROGRAM_BUFFER) {
+          src[0] = t->buffers[inst->resource.index];
+       } else if (inst->resource.file == PROGRAM_HW_ATOMIC) {
+@@ -6336,7 +6493,7 @@ compile_tgsi_instruction(struct st_translate *t,
+ 
+    case TGSI_OPCODE_STORE:
+       if (inst->resource.file == PROGRAM_MEMORY) {
+-         dst[0] = ureg_dst(t->shared_memory);
++         dst[0] = ureg_dst(inst->resource.index == 1 ? t->global_memory : t->shared_memory);
+       } else if (inst->resource.file == PROGRAM_BUFFER) {
+          dst[0] = ureg_dst(t->buffers[inst->resource.index]);
+       } else {
+@@ -7102,6 +7259,8 @@ st_translate_program(
+ 
+    if (program->use_shared_memory)
+       t->shared_memory = ureg_DECL_memory(ureg, TGSI_MEMORY_TYPE_SHARED);
++   if (program->use_global_memory)
++      t->global_memory = ureg_DECL_memory(ureg, TGSI_MEMORY_TYPE_GLOBAL);
+ 
+    for (i = 0; i < program->shader->Program->info.num_images; i++) {
+       if (program->images_used & (1 << i)) {
+@@ -7258,6 +7417,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
  
     v->renumber_registers();
  
@@ -6421,7 +9019,7 @@ index 8ee1094..27a4455 100644
     /* Write the END instruction. */
     v->emit_asm(NULL, TGSI_OPCODE_END);
  
-@@ -7548,11 +7664,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+@@ -7548,11 +7738,15 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
        } else {
           /* Repeat it until it stops making changes. */
           bool progress;
@@ -6611,19 +9209,30 @@ index 1486cbc..f33f7be 100644
  	install: true,
  )
 diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
-index 7ce5809..ec5296a 100644
+index 7ce5809..03313bc 100644
 --- a/source/compiler_iface.cpp
 +++ b/source/compiler_iface.cpp
-@@ -202,7 +202,7 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
+@@ -200,9 +200,9 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
+ 	return ret;
+ }
  
- DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+-DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
++DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel, int o2nRegs) :
  	m_stage{stage}, m_glsl{}, m_tgsi{}, m_tgsiNumTokens{}, m_info{}, m_code{}, m_codeSize{},
 -	m_nvsh{}, m_dkph{}
 +	m_nvsh{}, m_dkph{}, m_fastGs{}, m_hasOmap{}, m_omap{}
  {
  	m_nvsh.version = 3;
  	m_nvsh.sass_version = 3;
-@@ -289,8 +289,87 @@ DekoCompiler::~DekoCompiler()
+@@ -258,6 +258,7 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+ 	m_info.bin.sourceRep = PIPE_SHADER_IR_TGSI;
+ 
+ 	m_info.optLevel = optLevel;
++	m_info.o2nRegs = o2nRegs;
+ 
+ 	m_info.io.auxCBSlot      = 17;            // Driver constbuf c[0x0]. Note that codegen was modified to transform constbuf ids like such: final_id = (raw_id + 1) % 18
+ 	m_info.io.drawInfoBase   = 0x000;         // This is used for gl_BaseVertex, gl_BaseInstance and gl_DrawID (in that order)
+@@ -289,8 +290,87 @@ DekoCompiler::~DekoCompiler()
  	glsl_frontend_exit();
  }
  
@@ -6711,7 +9320,7 @@ index 7ce5809..ec5296a 100644
  	m_glsl = glsl_program_create(glsl, m_stage);
  	if (!m_glsl) return false;
  
-@@ -298,6 +377,10 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
+@@ -298,6 +378,10 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
  	m_info.bin.source = m_tgsi;
  	m_info.bin.smemSize = glsl_program_compute_get_shared_size(m_glsl); // Total size of glsl shared variables. (translation process doesn't actually need this, but for the sake of consistency with nouveau, we keep this value here too)
  	m_info.driverPriv = m_glsl;
@@ -6722,7 +9331,7 @@ index 7ce5809..ec5296a 100644
  	int ret = nv50_ir_generate_code(&m_info);
  	if (ret < 0)
  	{
-@@ -310,7 +393,16 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
+@@ -310,7 +394,16 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
  	if (m_info.io.int_divmod)
  		fprintf(stderr, "warning: program uses non-constant integer division/modulo, which is unsupported by hardware; floating point emulation with resulting loss of precision has been applied\n");
  
@@ -6740,7 +9349,7 @@ index 7ce5809..ec5296a 100644
  	RetrieveAndPadCode();
  	GenerateHeaders();
  	return true;
-@@ -432,9 +524,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -432,14 +525,34 @@ void DekoCompiler::GenerateHeaders()
  
  			// Generate output map (Omap)
  			//-----------------------------------------------------------------
@@ -6766,7 +9375,18 @@ index 7ce5809..ec5296a 100644
  
  			// There are no "regular" attachments, but the shader still needs to be
  			// executed. It seems like it wants to think that it has some color
-@@ -557,6 +664,21 @@ void DekoCompiler::GenerateHeaders()
+ 			// outputs in order to actually run.
+-			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth)
++			// Ounce2NX change: when "#pragma o2n_omap 0x00000000" explicitly
++			// declares zero colour outputs (as in the Switch 2 shader header),
++			// leave omap_target zero instead of synthesizing RT0 = 0xf, which
++			// otherwise writes uninitialized registers into a bound colour target.
++			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth &&
++			    !(m_hasOmap && m_omap == 0))
+ 				m_nvsh.SetPsOmapTarget(0, 0xf);
+ 
+ 			if (m_info.io.sampleMask < PIPE_MAX_SHADER_OUTPUTS)
+@@ -557,6 +670,21 @@ void DekoCompiler::GenerateHeaders()
  							break;
  					}
  
@@ -6788,7 +9408,7 @@ index 7ce5809..ec5296a 100644
  					m_dkph.geom.flag_47c = m_info.io.layer_viewport_relative;
  					break;
  				}
-@@ -618,6 +740,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -618,6 +746,24 @@ void DekoCompiler::GenerateHeaders()
  					}
  				}
  			}
@@ -6814,10 +9434,10 @@ index 7ce5809..ec5296a 100644
  	}
  }
 diff --git a/source/compiler_iface.h b/source/compiler_iface.h
-index 63e1042..aa1abeb 100644
+index 63e1042..4dd9dea 100644
 --- a/source/compiler_iface.h
 +++ b/source/compiler_iface.h
-@@ -30,6 +30,15 @@ class DekoCompiler
+@@ -30,11 +30,20 @@ class DekoCompiler
  	NvShaderHeader m_nvsh;
  	DkshProgramHeader m_dkph;
  
@@ -6833,6 +9453,12 @@ index 63e1042..aa1abeb 100644
  	void RetrieveAndPadCode();
  	void GenerateHeaders();
  
+ public:
+-	DekoCompiler(pipeline_stage stage, int optLevel = 3);
++	DekoCompiler(pipeline_stage stage, int optLevel = 3, int o2nRegs = 0);
+ 	~DekoCompiler();
+ 
+ 	bool CompileGlsl(const char* glsl);
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
 index 5e940ca..ecd260c 100644
 --- a/source/glsl_frontend.cpp
@@ -6874,7 +9500,7 @@ index 5e940ca..ecd260c 100644
  			goto _fail;
  	}
 diff --git a/source/main.cpp b/source/main.cpp
-index 146e065..480f508 100644
+index 146e065..dd5af89 100644
 --- a/source/main.cpp
 +++ b/source/main.cpp
 @@ -1,6 +1,22 @@
@@ -6900,26 +9526,39 @@ index 146e065..480f508 100644
  static int usage(const char* prog)
  {
  	fprintf(stderr,
-@@ -12,6 +28,7 @@ static int usage(const char* prog)
+@@ -12,6 +28,9 @@ static int usage(const char* prog)
  		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
  		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
  		"  -v, --version      Displays version information\n"
 +		"  --o2n-id           Displays the source identity (Ounce2NX)\n"
++		"  --o2n-fast[=<n>]   Schedules the code for its latency (Ounce2NX); may use\n"
++		"                     up to n registers (default: no more than it needs)\n"
  		, prog);
  	return EXIT_FAILURE;
  }
-@@ -28,6 +45,7 @@ int main(int argc, char* argv[])
+@@ -28,9 +47,12 @@ int main(int argc, char* argv[])
  		{ "stage",   required_argument, NULL, 's' },
  		{ "help",    no_argument,       NULL, '?' },
  		{ "version", no_argument,       NULL, 'v' },
 +		{ "o2n-id",  no_argument,       NULL, 'I' },
++		{ "o2n-fast", optional_argument, NULL, 'F' },
  		{ NULL, 0, NULL, 0 }
  	};
  
-@@ -42,6 +60,11 @@ int main(int argc, char* argv[])
++	int optLevel = 3, o2nRegs = 0;
+ 	int opt, optidx = 0;
+ 	while ((opt = getopt_long(argc, argv, "o:r:t:s:?v", long_options, &optidx)) != -1)
+ 	{
+@@ -42,6 +64,17 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;
  			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
++			case 'F':
++				optLevel = 4;
++				o2nRegs = optarg ? atoi(optarg) : 0;
++				if (o2nRegs < 0 || o2nRegs > 255)
++					return usage(argv[0]);
++				break;
 +			case 'I':
 +				if (!O2N_UAM_ID[0])
 +					return EXIT_FAILURE;
@@ -6928,3 +9567,12 @@ index 146e065..480f508 100644
  			default:  return usage(argv[0]);
  		}
  	}
+@@ -94,7 +127,7 @@ int main(int argc, char* argv[])
+ 	fclose(fin);
+ 	glsl_source[fsize] = 0;
+ 
+-	DekoCompiler compiler{stage};
++	DekoCompiler compiler{stage, optLevel, o2nRegs};
+ 	bool rc = compiler.CompileGlsl(glsl_source);
+ 	delete[] glsl_source;
+ 

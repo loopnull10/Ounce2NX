@@ -11,7 +11,9 @@ usage: o2n_shbuild.py --profile <profile> [options] <extract dir> <work dir>
                   failed.txt; a rerun continues where the last one stopped
 
 options:
-  --profile DIR   the game's profile (games/<folder>). Each of its
+  --profile DIR   the game's profile (games/<folder>); its shaders.ini, if
+                  it has one, says how the game's pack is built (below).
+                  Each of its
                   shader_swap lines names a replacement written for the game,
                   <profile folder>/custom_shaders/<replacement key>.glsl (a
                   version's versions/<version>/custom_shaders first); it is
@@ -25,6 +27,9 @@ options:
                   (not written to the extraction's list), and each vertex
                   shader of a shader_trim line is compiled without the
                   outputs no program reads (trim_reads)
+  --fast          compile VS/PS/CS with uam --o2n-fast and o2n_mesh.pure_flush
+                  (falls back to plain uam per shader if --o2n-fast fails)
+  --flat-raw      rewrite LoadMultiRaw* helpers in VS/PS/CS with o2n_mesh.flat_raw
   --no-profile    build without a profile (a test build): no replacements,
                   no host answers, image lines or trimmed shaders of a
                   profile
@@ -80,9 +85,13 @@ options:
   --host FILE     a JSON object of host answers for the translator, e.g.
                   {"QueryHostFlushesGraphicsCompareDenormals": false} to
                   keep the flush in front of .FTZ compares (an A/B pack);
-                  part of the translator's stamp below. With answers from
-                  the profile as well, both go to <work dir>/host.json,
-                  which the translator gets instead
+                  part of the translator's stamp below. The profile's own
+                  answers (<profile folder>/xlate-host.json, the same kind
+                  of object, then its shader_host lines over them: the
+                  game's, in every build of its pack) come first, and
+                  --host's replace them answer by answer; all go to the
+                  translator as one file in the work dir: xlate-host.json
+                  when the profile has that file, else host.json
 
 A work dir remembers which uam and translator built it (tools.json, by
 their files' hashes and the host answers' file's, and uam_ids: the source id of
@@ -117,9 +126,14 @@ Retries, each reported in results.tsv:
   - a compute shader with more than 16 storage buffers (Switch 2 compute
     shaders read their uniform buffers through global memory too):
     translated again reading those as uniform buffers;
+  - uam's register allocation gave up (error -4): translated again with
+    expressions at most 8 operations deep (a chain of partial sums is no
+    longer one tree at its last use that keeps every value it reads live);
   - a uam crash or timeout: compiled again without 'precise' (which only
     forbids fusing and reordering float operations). Such modules are
-    marked in results.tsv and summary.txt.
+    marked in results.tsv and summary.txt. A crashing uam writes no core
+    file (the build's core size limit is 0): with hundreds of crashes,
+    systemd-coredump filled the swap and stalled the computer.
 Every shader that still has no module is in failed.txt with its error, and
 the next build tries it again.
 
@@ -138,6 +152,32 @@ not, while the first version compiled with it. b/pick/ holds the modules taken, 
 first version's in the pack; results.tsv names each and summary.txt counts
 them. Off by default: it costs a second translation of every shader and
 the compiles of those that differ, and it rarely finds a better one.
+
+The profile's shaders.ini (optional) holds what a game's pack needs beyond
+the defaults, so a plain build, and the GUI's Shader pack step, make the
+pack the game runs with. 'name = value' lines, '#' starts a comment; a
+file it names is in the profile folder:
+  gfx_scratch_max  the pack's --gfx-scratch-max (tools/host/o2n_shpack.py):
+                   Ocarina of Time stops at boot when its pack asks for
+                   more scratch memory per warp than 0xe000
+  maxregs          a '<key> <n>' list, as --maxregs (whose caps come after
+                   it, so they win)
+  shaders          optional switches for regular VS/PS/CS shaders: fast flat-raw
+  mesh             'off', or the switches of o2n_meshbuild.py without their
+                   dashes: indexed-vs direct-out direct-task fast flat-raw
+                   light-step hoist (the runtime's gpu_mesh_* switches name
+                   the ones they need; hoist changes no result)
+  mesh_skip_hidden, mesh_one_probe, mesh_maxregs
+                   o2n_meshbuild.py's --skip-hidden, --one-probe and
+                   --maxregs lists
+
+Task and mesh shaders (stages ts and ms of the extraction) are built too,
+unless mesh = off: their translator jobs (o2n_mesh.py) in <work dir>/mesh/in,
+their GLSL in mesh/glsl, and o2n_meshbuild.py's modules in mesh/out, which
+go into the pack ahead of the other shaders. With --keys, only the listed
+ones. A rerun with the same tools, settings, lists and shaders keeps
+mesh/out. 'fast' needs a uam with --o2n-fast: with one that lacks it, the
+build says so and leaves it out (the modules are slower, not wrong).
 """
 import collections
 import concurrent.futures as cf
@@ -158,6 +198,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
 SOME_FAILED = 3  # the exit status when some shaders did not build
 EXE = ".exe" if os.name == "nt" else ""
+MESHBUILD = os.path.join(ROOT, "tools", "shaders", "o2n_meshbuild.py")
 GSFOLD = os.path.join(ROOT, "tools", "shaders", "o2n_gsfold.py")
 UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
@@ -553,6 +594,8 @@ class Opts:
         self.whole = False
         self.no_profile = False
         self.second = False
+        self.fast = False
+        self.flat_raw = False
         self.label = ""  # in the progress lines: "second version: " for that build
         self.maxregs = {}
         self.j = default_jobs()
@@ -572,6 +615,10 @@ class Opts:
                 self.fix_pack = True
             elif a == "--whole":
                 self.whole = True
+            elif a == "--fast":
+                self.fast = True
+            elif a == "--flat-raw":
+                self.flat_raw = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
                        "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
                 v = next(it, None)
@@ -614,30 +661,106 @@ class Opts:
         if self.profile and self.no_profile:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
+        self.build = profile_build(self.profile) if self.profile else {}
+        if "shaders" in self.build:
+            sw = self.build["shaders"].split()
+            if "fast" in sw:
+                self.fast = True
+            if "flat-raw" in sw:
+                self.flat_raw = True
+        if "maxregs" in self.build:  # the profile's caps, then --maxregs's over them
+            self.maxregs = dict(read_maxregs(self.build["maxregs"]), **self.maxregs)
         prof_host, self.profile_images, self.trims = (
             profile_shader_lines(self.profile) if self.profile else ({}, set(), set()))
         self.host_answers = {}
         if self.host:
-            try:
-                with open(self.host) as f:
-                    host = json.load(f)
-            except (OSError, ValueError) as e:
-                die("--host %s: %s" % (self.host, e))
-            if not isinstance(host, dict):
-                die("--host %s: not a JSON object" % self.host)
-            self.host_answers = host
-        if prof_host:
-            # The profile's answers and the --host file's (which win) in one
-            # file: the translator reads one, and the work dir's stamp
-            # follows that one.
-            self.host_answers = {**prof_host, **self.host_answers}
-            self.host = write_host(os.path.abspath(os.path.join(self.work, HOST_NAME)),
+            self.host_answers = read_host(self.host, "--host")
+        game = profile_host(self.profile) if self.profile else {}
+        if game or prof_host:
+            # The profile's answers (its xlate-host.json, then its shader_host
+            # lines over them) and the --host file's (which win) in one file:
+            # the translator reads one, and the work dir's stamp follows that
+            # one, by its name too (xlate-host.json for a profile with that
+            # file, as the fork named it; host.json otherwise, as upstream).
+            self.host_answers = {**game, **prof_host, **self.host_answers}
+            name = PROFILE_HOST if game else HOST_NAME
+            self.host = write_host(os.path.abspath(os.path.join(self.work, name)),
                                    self.host_answers)
         if self.host_answers.get(HOIST_OFF, True) is False:
             self.second = False  # the first version is already built without the step
         for path, what in ((self.uam, "uam"), (self.xlate, "the translator")):
             if not os.path.exists(path):
                 die("%s not found at %s (scripts/build-shader-tools.sh builds it)" % (what, path))
+
+
+PROFILE_HOST = "xlate-host.json"  # a profile's host answers for the translator, and the merged ones in a work dir
+
+
+def read_host(path, what):
+    """The JSON object of host answers at path ({name: bool})."""
+    try:
+        with open(path) as f:
+            host = json.load(f)
+    except (OSError, ValueError) as e:
+        die("%s %s: %s" % (what, path, e))
+    if not isinstance(host, dict) or not all(isinstance(v, bool) for v in host.values()):
+        die("%s %s: not a JSON object of true/false answers" % (what, path))
+    return host
+
+
+def profile_host(path):
+    """The profile's host answers for the translator (<profile>/xlate-host.json),
+    {} without the file. Zelda's sets QueryHostRawWindow false: its raw global
+    memory goes through the patched uam's o2nGlobal* intrinsics and the
+    runtime's compact table, as its mesh shader builds (o2n_mesh.py) expect."""
+    f = os.path.join(path, PROFILE_HOST)
+    return read_host(f, "the profile's") if os.path.isfile(f) else {}
+
+
+BUILD_INI = "shaders.ini"  # a profile's own build settings (the docstring's "The profile's shaders.ini")
+SHADER_SWITCHES = ("fast", "flat-raw")
+FAST_STAGES = ("vs", "ps", "cs")
+MESH_SWITCHES = ("indexed-vs", "direct-out", "direct-task", "fast", "flat-raw", "light-step", "hoist")
+MESH_LISTS = {"mesh_skip_hidden": "--skip-hidden=", "mesh_one_probe": "--one-probe=",
+              "mesh_maxregs": "--maxregs="}
+
+
+def profile_build(path):
+    """The profile's shaders.ini as {name: value} (a file's value as its
+    path), {} without the file."""
+    f = os.path.join(path, BUILD_INI)
+    conf = {}
+    if not os.path.isfile(f):
+        return conf
+    with open(f) as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            name, eq, value = (x.strip() for x in line.partition("="))
+            if not eq or not value:
+                die("%s line %d: want 'name = value'" % (f, n))
+            if name == "gfx_scratch_max":
+                try:
+                    int(value, 0)
+                except ValueError:
+                    die("%s line %d: gfx_scratch_max wants a number such as 0xe000" % (f, n))
+            elif name == "shaders":
+                words = value.split()
+                if any(w not in SHADER_SWITCHES for w in words):
+                    die("%s line %d: shaders wants some of: %s" % (f, n, " ".join(SHADER_SWITCHES)))
+            elif name == "mesh":
+                words = value.split()
+                if words != ["off"] and any(w not in MESH_SWITCHES for w in words):
+                    die("%s line %d: mesh wants off, or some of: %s" % (f, n, " ".join(MESH_SWITCHES)))
+            elif name in MESH_LISTS or name == "maxregs":
+                value = os.path.abspath(os.path.join(path, value))
+                if not os.path.isfile(value):
+                    die("%s line %d: %s not found" % (f, n, value))
+            else:
+                die("%s line %d: unknown setting %s" % (f, n, name))
+            conf[name] = value
+    return conf
 
 
 SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
@@ -793,12 +916,16 @@ def build_swaps(opts, jobs, comp, fails):
 
 # --- jobs --------------------------------------------------------------------------
 
+MESH_STAGES = ("ts", "ms")  # task and mesh shaders: tools/shaders/o2n_mesh.py and o2n_meshbuild.py build them
+
+
 def load_extract(d):
+    """The extraction's shaders but its task and mesh ones, which need the mesh build."""
     rows = {}
     with open(os.path.join(d, "shaders.tsv")) as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
-            if p[0] == "key" or len(p) < 6:
+            if p[0] == "key" or len(p) < 6 or p[1] in MESH_STAGES:
                 continue
             rows[p[0]] = (p[1], p[2], int(p[3]), int(p[4]), int(p[5]))
     return rows
@@ -1669,16 +1796,44 @@ class Compiler:
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.memory = opts.mem if opts.mem else memory_budget(free_memory())
+        self.fast = bool(getattr(opts, "fast", False))
+        self.flat_raw = bool(getattr(opts, "flat_raw", False))
+        if self.fast and not uam_has(opts.uam, "--o2n-fast"):
+            print("o2n_shbuild: this uam has no --o2n-fast: regular shaders are built without "
+                  "'fast', slower but right", flush=True)
+            self.fast = False
+        self._om = None
+        if self.fast or self.flat_raw:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import o2n_mesh as om
+            self._om = om
 
-    def run(self, st, dst, src, cap=0):
+    def prepare_glsl(self, st, data):
+        """Apply flat_raw and/or pure_flush for VS/PS/CS when enabled."""
+        if st not in FAST_STAGES or not (self.fast or self.flat_raw):
+            return data
+        text = data.decode(errors="replace")
+        om = self._om
+        if self.flat_raw:
+            helpers = sum(1 for l in text.split("\n") if om._FR_HEAD.match(l))
+            if helpers:
+                ft, n = om.flat_raw(om.compact_raw(text))
+                if n == helpers:
+                    text = ft
+        if self.fast:
+            text, _ = om.pure_flush(text)
+        return text.encode()
+
+    def run(self, st, dst, src, cap=0, fast=False):
         """(rc, text): crashed(rc) for a crash or a timeout. cap: the
         register limit (0: uam's own)."""
         env = self.env
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
+        cmd = self.prefix + [self.opts.uam, "-s", UAM_STAGE[st]] + (["--o2n-fast"] if fast else []) + [
+            "-o", dst, src]
         try:
-            r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst, src],
-                               capture_output=True, text=True, errors="replace",
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                                timeout=self.opts.timeout, env=env)
             return r.returncode, (r.stderr + r.stdout).strip()
         except subprocess.TimeoutExpired:
@@ -1696,7 +1851,7 @@ class Compiler:
         source has to be compiled. h: the GLSL's SHA-1 when the caller has
         it already (compile_all), so the source is not unpacked again; it
         is read only when a newer uam's changes have to be checked."""
-        key = job["key"]
+        key, st = job["key"], job["stage"]
         w = self.opts.work
         m = read_json(os.path.join(w, "comp", key + ".json"))
         if not isinstance(m, dict):
@@ -1707,11 +1862,15 @@ class Compiler:
             h = hashlib.sha1(data).hexdigest()
         dst = os.path.join(w, "dksh", key + ".dksh")
         cap = self.opts.maxregs.get(key, 0)
+        want_fast = self.fast and st in FAST_STAGES
+        want_flat = self.flat_raw and st in FAST_STAGES
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
         # disk (WSL shutting down) leaves such files. So is one that
         # failed: too little memory or a virus scanner may have been why.
         if m.get("glsl") == h and m.get("maxreg", 0) == cap and \
+                bool(m.get("fast", False)) == want_fast and \
+                bool(m.get("flat_raw", False)) == want_flat and \
                 m.get("rc") == 0 and nonempty(dst):
             same = m.get("uam") == self.uam_hash
             if not same and data is None:
@@ -1734,24 +1893,34 @@ class Compiler:
         if h is None:
             h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
+        compiled_data = self.prepare_glsl(st, data)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
-            f.write(data)
+            f.write(compiled_data)
         try:
-            return self._compile(key, st, src, dst, memo, h, data, cap)
+            return self._compile(key, st, src, dst, memo, h, compiled_data, cap)
         finally:
             os.unlink(src)
 
     def _compile(self, key, st, src, dst, memo, h, data, cap):
         t0 = time.time()
-        rc, err = self.run(st, dst, src, cap)
+        use_fast = self.fast and st in FAST_STAGES
+        use_flat = self.flat_raw and st in FAST_STAGES
+        rc, err = self.run(st, dst, src, cap, fast=use_fast)
         note = ""
+        if rc != 0 and use_fast:
+            rc_plain, err_plain = self.run(st, dst, src, cap, fast=False)
+            if rc_plain == 0:
+                last = err.splitlines()[-1] if err.strip() else "no message"
+                rc, err, note = 0, "", "compiled without --o2n-fast (%s)" % last[:120]
+            else:
+                rc, err = rc_plain, err_plain
         if crashed(rc):
             npsrc = os.path.join(self.opts.work, "tmp", key + ".np.glsl")
             with open(npsrc, "w") as g:
                 g.write(PRECISE.sub("", data.decode(errors="replace")))
             try:
-                rc2, err2 = self.run(st, dst, npsrc, cap)
+                rc2, err2 = self.run(st, dst, npsrc, cap, fast=False)
             finally:
                 os.unlink(npsrc)
             if rc2 == 0:
@@ -1767,6 +1936,10 @@ class Compiler:
             out["uam_id"] = self.uam_id
         if cap:
             out["maxreg"] = cap
+        if use_fast:
+            out["fast"] = True
+        if use_flat:
+            out["flat_raw"] = True
         with open(memo + ".tmp", "w") as f:
             json.dump(out, f)
         os.replace(memo + ".tmp", memo)
@@ -1791,7 +1964,7 @@ def compile_all(opts, comp, todo):
         for j, (n, h) in zip(todo, ex.map(measure, todo)):
             size[j["key"]], sha[j["key"]] = n, h
     for j in todo:
-        groups[(sha[j["key"]], opts.maxregs.get(j["key"], 0))].append(j)
+        groups[(sha[j["key"]], opts.maxregs.get(j["key"], 0), j["stage"])].append(j)
     reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
@@ -1920,6 +2093,35 @@ def sbuf_retry(opts, jobs, comp, fails):
     return {j["key"] for j in todo}
 
 
+
+# uam's error when its register allocation gives up (nv50_ir_generate_code: -4)
+RA_FAILED = "Error compiling program: -4"
+# The depth ra_retry asks for: chains of partial sums end every few operations
+RA_EXPR_DEPTH = 8
+
+
+def ra_retry(opts, jobs, comp, fails):
+    """uam's register allocation gives up (error -4) on a shader that keeps
+    too many values live at once to spill: the translator moves each
+    single-use temporary into its use, so a chain of partial sums becomes
+    one tree at its last use, and every value the chain reads (texture
+    results, say) stays live up to there. Translated again with
+    expressions RA_EXPR_DEPTH operations deep kept as assignments where they
+    are computed ("expr_depth"; the same operations, in the same order)."""
+    todo = [j for j in jobs if not j.get("expr_depth") and j["key"] in comp and
+            comp[j["key"]][0] != 0 and RA_FAILED in comp[j["key"]][1]]
+    if not todo:
+        return set()
+    for j in todo:
+        j["expr_depth"] = RA_EXPR_DEPTH
+    translate(opts, todo, fails)
+    save_jobs(opts, jobs)
+    ok = [j for j in todo if j["key"] not in fails]
+    compile_all(opts, comp, ok)
+    print("o2n_shbuild: register allocation retry: %d translated again, %d compile now" % (
+        len(todo), sum(comp[j["key"]][0] == 0 for j in ok)), flush=True)
+    return {j["key"] for j in todo}
+
 # --- second version (without the predicated block step) --------------------------
 
 def warps(gprs):
@@ -2029,9 +2231,145 @@ def norm(msg):
     return re.sub(r"'[^']*'", "'X'", msg)[:160]
 
 
+def mesh_rows(d):
+    """The extraction's task and mesh shaders: (key, stage, part, offset, control length, code length)."""
+    rows = []
+    with open(os.path.join(d, "shaders.tsv")) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if p[0] != "key" and len(p) >= 6 and p[1] in MESH_STAGES:
+                rows.append((p[0], p[1], p[2], int(p[3]), int(p[4]), int(p[5])))
+    return rows
+
+
+def uam_has(uam, option):
+    """Whether the uam binary knows an option (its name, without the dashes, is in the binary)."""
+    try:
+        with open(uam, "rb") as f:
+            return option.lstrip("-").encode() in f.read()
+    except OSError:
+        return False
+
+
+def mesh_build(opts):
+    """The task and mesh shaders (see the docstring): <work dir>/mesh/out, or
+    None when there are none to build."""
+    conf = opts.build
+    words = conf.get("mesh", "").split()
+    if words == ["off"]:
+        return None
+    rows = mesh_rows(opts.extract)
+    if opts.keys:
+        want = set()
+        for path in opts.keys:
+            with open(path) as f:
+                want.update(w[0] for w in (line.split() for line in f) if w and KEY.fullmatch(w[0]))
+        rows = [r for r in rows if r[0] in want]
+    if not rows:
+        return None
+    if "fast" in words and not uam_has(opts.uam, "--o2n-fast"):
+        print("o2n_shbuild: this uam has no --o2n-fast: the task and mesh shaders are built without "
+              "'fast' (shaders.ini), slower but right", flush=True)
+        words = [w for w in words if w != "fast"]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import o2n_mesh as om
+    md = os.path.join(opts.work, "mesh")
+    ind, gd, out = (os.path.join(md, s) for s in ("in", "glsl", "out"))
+    shutil.rmtree(ind, ignore_errors=True)
+    os.makedirs(ind)
+    jobs, skipped, h = [], [], hashlib.sha256()
+    parts = {}
+    try:
+        for k, st, part, off, nctl, ncode in sorted(rows):
+            p = parts.get(part) or parts.setdefault(part, open(os.path.join(opts.extract, "parts", part), "rb"))
+            p.seek(off)
+            ctl = p.read(nctl)
+            area = p.read(ncode)
+            h.update(k.encode() + ctl + area)
+            i, why = (om.mesh_info if st == "ms" else om.task_info)(ctl, area)
+            if why:
+                skipped.append("%s %s %s" % (k, st, why))
+                continue
+            a, e = struct.unpack_from("<II", ctl, 0x40)
+            base = os.path.join(ind, k)
+            for ext, data in ((".code", area[om.SPH:i["ilen"]]), (".ctl", ctl), (".area", area)):
+                with open(base + ext, "wb") as f:
+                    f.write(data)
+            c1 = None
+            if a < e <= len(area):
+                c1 = base + ".c1"
+                with open(c1, "wb") as f:
+                    f.write(area[a:e])
+            j = (om.job if st == "ms" else om.task_job)(k, i, base + ".code", c1)
+            j["ctl"], j["area"] = base + ".ctl", base + ".area"
+            jobs.append(j)
+    finally:
+        for f in parts.values():
+            f.close()
+    args = ["--" + w for w in words] + [MESH_LISTS[n] + conf[n] for n in sorted(MESH_LISTS) if n in conf]
+    here = os.path.dirname(os.path.abspath(__file__))
+    stamp = {"uam": opts.tools["uam"], "xlate": opts.tools["xlate"], "args": args,
+             "host": file_hash([opts.host]) if opts.host else "",
+             "lists": {n: file_hash([conf[n]]) for n in sorted(MESH_LISTS) if n in conf},
+             "tools": file_hash([os.path.join(here, f) for f in (
+                 "o2n_mesh.py", "o2n_meshbuild.py", "o2n_hidden.py", "o2n_probe.py", "o2n_hoist.py")]),
+             "shaders": h.hexdigest()}
+    stamp_path = os.path.join(md, "stamp.json")
+    if read_json(stamp_path) == stamp and os.path.isdir(os.path.join(out, "dksh")):
+        shutil.rmtree(ind, ignore_errors=True)
+        print("o2n_shbuild: %d task and mesh shaders: kept from the last build" % len(jobs), flush=True)
+        return out
+    with contextlib.suppress(OSError):
+        os.unlink(stamp_path)
+    for d in (gd, out):
+        shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(gd)
+    jp = os.path.join(md, "jobs.json")
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    with open(os.path.join(md, "skipped.txt"), "w") as f:
+        f.writelines(s + "\n" for s in skipped)
+    print("o2n_shbuild: %d task and mesh shaders (%d left out, mesh/skipped.txt): translating" % (
+        len(jobs), len(skipped)), flush=True)
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
+                       ([opts.host] if opts.host else []), capture_output=True, text=True)
+    failed = [line.split("\t")[1] for line in r.stderr.splitlines() if line.startswith("FAIL\t")]
+    if r.returncode not in (0, 1) and not failed:
+        die("the translator failed on the task and mesh shaders: %s" % r.stderr.strip()[-500:])
+    if failed:
+        print("o2n_shbuild: %d task and mesh shaders did not translate (first: %s)" % (
+            len(failed), failed[0]), flush=True)
+    jobs = [j for j in jobs if os.path.exists(os.path.join(gd, j["key"] + ".glsl"))]
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    print("o2n_shbuild: building them with o2n_meshbuild.py %s" % " ".join(
+        a if not a.startswith("--") or "=" not in a else a.split("=")[0] + "=" + os.path.basename(a.split("=", 1)[1])
+        for a in args), flush=True)
+    env = dict(os.environ)
+    env.setdefault("UAM_RA_RETRIES", "16")
+    r = subprocess.run([sys.executable, "-I", MESHBUILD, opts.uam, jp, gd, out] + args,
+                       capture_output=True, text=True, env=env)
+    for line in r.stdout.splitlines():
+        if line.startswith(("mesh and task shaders built", "FALLBACK", "FAIL")):
+            print("o2n_shbuild: " + line, flush=True)
+    if not os.path.isdir(os.path.join(out, "dksh")):
+        die("o2n_meshbuild.py made nothing: %s" % (r.stdout + r.stderr).strip()[-500:])
+    shutil.rmtree(ind, ignore_errors=True)
+    # Kept for the next build only when o2n_meshbuild.py built every shader: a rerun tries the
+    # others again instead of keeping a pack without them.
+    if not nonempty(os.path.join(out, "failed.txt")):
+        with open(stamp_path, "w") as f:
+            json.dump(stamp, f, sort_keys=True)
+    return out
+
+
 def main():
     open_files_limit()
     opts = Opts(sys.argv[1:])
+    # No core files from crashing uam runs (inherited by every child).
+    with contextlib.suppress(ImportError, ValueError, OSError):
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)
     rows = load_extract(opts.extract)
@@ -2123,6 +2461,7 @@ def main():
     comp = {}
     compile_all(opts, comp, [j for j in jobs if j["key"] not in fails])
     retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)
+    retried |= ra_retry(opts, jobs, comp, fails)
     picked = second_version(opts, jobs, comp, fails, redo | retried) if opts.second else {}
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
 
@@ -2143,8 +2482,11 @@ def main():
                     extra = [note] if note else []
                     if j.get("swap_of"):
                         extra.append("replaces %s (shader_swap)" % j["swap_of"])
-                    if k in retried:
+                    if k in retried and j.get("sampler_types"):
                         extra.append("textureSize types %s" % json.dumps(j.get("sampler_types")))
+                    if j.get("expr_depth"):
+                        extra.append("expressions at most %d deep (register allocation retry)" %
+                                     j["expr_depth"])
                     if j.get("image_formats"):
                         extra.append("image formats %s" % json.dumps(j["image_formats"]))
                     if j.get("layer_clamp"):
@@ -2205,6 +2547,7 @@ def main():
     for sub in ("in", "tmp"):
         with contextlib.suppress(OSError):
             os.rmdir(os.path.join(opts.work, sub))
+    mesh_out = mesh_build(opts)
 
     built = tot["ok"] == sum(tot.values())
     if opts.pack and (built or not opts.whole):
@@ -2212,9 +2555,13 @@ def main():
         cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
+        if "gfx_scratch_max" in opts.build:
+            cmd += ["--gfx-scratch-max", opts.build["gfx_scratch_max"]]
         if opts.fix_pack:
             cmd.append("--fix-pack")
         cmd.append(opts.pack)
+        if mesh_out:  # ahead of the rest: their vertex shaders' keys are their own
+            cmd.append("%s:%s" % (os.path.join(mesh_out, "dksh"), os.path.join(mesh_out, "meta")))
         if picked:  # the second version's modules taken, ahead of the first version's
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),
                                   os.path.join(opts.work, "b", "glsl")))

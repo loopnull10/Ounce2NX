@@ -16,6 +16,7 @@
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
 #include "o2n/log.h"
+#include "o2n/pack.h"
 #include "o2n/util.h"
 #include "o2n/zram.h"
 
@@ -252,6 +253,56 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
                 break;
             }
             fp = frame[0];
+        }
+        /* What the registers point at: the first two words (an object's vtable pointer, for
+           one), and for x0 (this, at a virtual call) the first 16 words of what its first word
+           points at. */
+        for (int r = 0; r < 29; r++) {
+            uint64_t v = ctx->cpu_gprs[r].x;
+            if (v < 0x10000 || (v & 7) || !o2n_gate_readable(v, 16)) {
+                continue;
+            }
+            const uint64_t *q = (const uint64_t *)(uintptr_t)v;
+            char a[48], b[48];
+            o2n_gate_describe(q[0], a, sizeof(a));
+            o2n_gate_describe(q[1], b, sizeof(b));
+            O2N_ERR("  [x%d] %s %s", r, a, b);
+        }
+        uint64_t vt = 0;
+        if (!(ctx->cpu_gprs[0].x & 7) && o2n_gate_readable(ctx->cpu_gprs[0].x, 8)) {
+            vt = *(const uint64_t *)(uintptr_t)ctx->cpu_gprs[0].x;
+        }
+        if (vt && !(vt & 7) && o2n_gate_readable(vt, 128)) {
+            const uint64_t *s = (const uint64_t *)(uintptr_t)vt;
+            for (int k = 0; k < 16; k += 4) {
+                char w0[48], w1[48], w2[48], w3[48];
+                o2n_gate_describe(s[k], w0, sizeof(w0));
+                o2n_gate_describe(s[k + 1], w1, sizeof(w1));
+                o2n_gate_describe(s[k + 2], w2, sizeof(w2));
+                o2n_gate_describe(s[k + 3], w3, sizeof(w3));
+                O2N_ERR("  [[x0]+0x%02x] %s %s %s %s", k * 8, w0, w1, w2, w3);
+            }
+        }
+        /* What memory packing did to the chunks the registers point into
+           (stale data after a restore, EVT60b): one note per chunk. */
+        static const char *const k_rn[29] = {
+            "x0",  "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",  "x8",  "x9",
+            "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19",
+            "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"};
+        uint64_t noted[30];
+        uint32_t nn = 0;
+        for (int r = 0; r < 30; r++) {
+            uint64_t v = r < 29 ? ctx->cpu_gprs[r].x : ctx->far.x;
+            uint64_t ch = v & ~0xffffull;
+            bool dup = false;
+            for (uint32_t i = 0; i < nn && !dup; i++) {
+                dup = noted[i] == ch;
+            }
+            if (dup || v < 0x10000) {
+                continue;
+            }
+            noted[nn++] = ch;
+            o2n_pack_crash_note(r < 29 ? k_rn[r] : "far", v);
         }
         /* What the registers point at in the lazy heap, 16 words each: a
            crash on a value read from an object shows the object as it is

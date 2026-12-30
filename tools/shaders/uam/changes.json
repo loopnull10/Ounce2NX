@@ -103,6 +103,65 @@
       "id": "13b20c7d8c849f8f",
       "what": "compiles faster and in less memory: which values are needed where as sets of bits, the interference graph as lists of numbers, lookups in place of searches, and no more GLSL passes once a round of them changed nothing. The modules are the same (6461 shaders of three games)",
       "rule": []
+    },
+    {
+      "id": "843bbceb695087ca",
+      "what": "a raw global atomic (o2nGlobalAtomic*) keeps its 64-bit address: nvc0's lowering added storage buffer 0's base to it, and the atomic wrote past the GPU's memory (Zelda, EVT103-EVT108)",
+      "rule": [{"glsl": "o2nGlobalAtomic"}]
+    },
+    {
+      "id": "7a5a8454816c1adf",
+      "what": "an integer times -(2^k - 1) or -(2^k + 1) keeps its sign (P4rfa1t/Ounce2NX 7749df3): both negated operands of ISCADD are another encoding, plus one, so x * -3 came out as 5x + 1. A block reached by a tree edge and then a cross edge, the exit of a main function that returns early, is no longer left out of the code (nmorgowicz/Ounce2NX 10db3ac, P4rfa1t/Ounce2NX 96ed2e9). Optimization can make such a multiply from any source, so every shader is compiled again",
+      "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "88d1d5f35f59fc9d",
+      "what": "an atomic on an image bound by number (imageAtomic*) has its own encoding: SUATOM with bit 54 clear, the handle in bits 36 to 48 and the type in bits 51 to 53. It was given the register form, which took the handle from a register nothing had set, and the image was never written (Zelda's SMAA weights, EVT165)",
+      "rule": [{"glsl": "imageAtomic"}]
+    },
+    {
+      "id": "750e328f1e0e2148",
+      "what": "the scheduler gives out the six dependency barriers better: barrier 5 is for reads only, results no one in the block reads share one, and a write that finds none free shares the one waited on next (at most 32 instructions on one), where each load of a run waited for the one before it. Only the scheduling words change, in nearly every shader; O2N_UAM_OLD_BARS=1 in the environment gives the old ones (Zelda, EVT165)",
+      "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "2bca424f56be9486",
+      "what": "the fork's changes (the four versions before) and upstream 0.1.5's (the four before those) in one uam. Upstream's are listed first, so a shader compiled by upstream's uam meets the fork's rules (every shader), and one compiled by the fork's meets upstream's rules here",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"},
+        {"glsl": "o2n_omap"}
+      ]
+    },
+    {
+      "id": "f285b2e5483e516e",
+      "what": "the uam the fork's Ocarina of Time packs were built with since EVT168 to EVT172: --o2n-fast (dependency barriers kept in flight across blocks, the flushes of o2n_mesh.py's pure_flush seen through) and the global loads of o2n_mesh.py's flat_raw. It gave the same modules as that uam for 240 compiles of the game's pixel, mesh and vertex shaders, plain and --o2n-fast. Every shader is compiled again",
+      "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "da6143ba842fa26f",
+      "what": "upstream 0.1.6's uam (072606bc63f4bb18) and the fork's (f285b2e5483e516e) in one: upstream's fixes of an integer a * 2 and a * 1 + c that became an IADD with both operands negated (IADD.PO, a + b + 1) come in; the fork's own fixes of x * -(2^k - 1) and x * -(2^k + 1) and of a block reached by a tree edge and then a cross edge (7a5a8454816c1adf) stay in place of upstream's versions of the same (they give the same results; the block order may differ). Upstream's entry is listed before the fork's, so a shader compiled by upstream 0.1.6's uam meets the fork's rules (every shader); one compiled by the fork's meets this rule",
+      "rule": [
+        {"module": "neg_add"}
+      ]
+    },
+    {
+      "id": "ce2cf37fe60d815e",
+      "what": "WhiteCoreWebUI's b57cdf8 (his id 50ab618b54604395): an aligned raw global vector load (o2nGlobalLoad2, o2nGlobalLoad3, o2nGlobalLoad4; from size-aligned Switch 2 LDG.64/LDG.128 over page-aligned gmem entries) is one 64- or 128-bit load in handleLOAD, not two to four 32-bit ones that MemoryOpt::combineLd had to merge again. combineLd refuses indirect loads in compute programs, so compute shaders and the emulated task and mesh shaders got LDG.E.32 x4 where they now get LDG.E.128 (the gain). The change is in the converter for every stage, so vertex and pixel shaders with these loads are compiled again too",
+      "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
+    },
+    {
+      "id": "f7c8162127dce762",
+      "what": "WhiteCoreWebUI's 06040cc (his id 70b55842b14915bf): Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
+      "rule": [{"glsl": "\\bo2nGlobalLoad4\\s*\\("}]
+    },
+    {
+      "id": "a34302cfaa10b644",
+      "what": "a pixel shader with '#pragma o2n_omap 0x00000000' (emitted by the translator when the Switch 2 header's omap_target is 0, e.g. a discard-only depth pass or an atomic/imageStore-only shader) keeps omap_target = 0 instead of uam's numColourResults == 0 fallback setting RT0 = 0xf (which wrote uninitialized registers into a still-bound colour target, causing neon/white sky bands in Zelda: Ocarina of Time). Shaders without #pragma o2n_omap compile as before",
+      "rule": [{"glsl": "o2n_omap"}]
+    },
+    {
+      "id": "927656a15f90f1bd",
+      "what": "upstream 0.1.7.1's uam (13b20c7d8c849f8f) and the fork's (a34302cfaa10b644) in one. Without --o2n-fast it compiles as upstream's does: assignBarriers, the two reordering passes and the second build (70 sources of the repository gave the same modules as 13b20c7d8c849f8f). With --o2n-fast the fork's passes run in their place: o2nSchedule orders the code, insertBarriers sets the barriers block by block and across blocks, stalls are counted as the fork counted them, and one build is made; upstream's other changes (peephole passes, register allocation, immediates in the constant buffer) apply there too, so those modules differ from the fork's. An exit under --o2n-fast now waits for what is still in flight (a pixel shader's results). The fork's barrier allocation of 750e328f1e0e2148 without --o2n-fast is gone: upstream's took its place. Upstream's two versions are listed before the fork's, as in 2bca424f56be9486; no rule, so every shader is compiled again"
     }
   ]
 }

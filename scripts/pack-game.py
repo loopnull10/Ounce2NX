@@ -71,6 +71,9 @@ Profile keys:
                    game's first EnsureSaveData, with the sizes of that time
   save_journal_size  its journal size in bytes, the most one commit may
                    write (default: nacptool's, 0x180000)
+  temporary_storage_size  temporary storage size in bytes (default: none). A
+                   game that mounts nn::fs temporary storage (Zelda: Ocarina
+                   of Time, "savt" at boot) aborts with 2002-1002 without it
   save_size_max, save_journal_size_max
                    the most the game may grow the two to with
                    nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
@@ -167,7 +170,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in SAVE_KEYS:
+    for k in SAVE_KEYS + ("temporary_storage_size",):
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -188,6 +191,7 @@ NACP_ADDON_BASE = 0x3070
 NACP_SAVE_OWNER = 0x3078
 NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
+NACP_TEMPORARY_STORAGE = 0x3168  # libnx NacpStruct.temporary_storage_size
 NACP_USER_SAVE_MAX = 0x3148
 NACP_USER_JOURNAL_MAX = 0x3150
 # Profile key -> NACP field. Each is a positive multiple of 0x4000 when set.
@@ -248,6 +252,9 @@ def fix_nacp(path, tid, prof):
         if top < size:
             die("%s_max 0x%x is less than %s 0x%x" % (key, top, key, size))
         struct.pack_into("<q", nacp, field[key + "_max"], top)
+    if prof.get("temporary_storage_size"):
+        struct.pack_into("<q", nacp, NACP_TEMPORARY_STORAGE, prof["temporary_storage_size"])
+        print("pack-game: temporary storage 0x%x bytes" % prof["temporary_storage_size"])
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANGUAGES, (1 << NACP_LANGUAGES) - 1)
     entry = bytes(nacp[:NACP_LANGUAGE_ENTRY])
     for i in range(1, NACP_LANGUAGES):

@@ -12,7 +12,9 @@ Ounce2NX's own changes are marked `Ounce2NX:` in the code:
 
 - Fixes for GLSL output: negation, atomics whose result is not used, reads
   from other lanes, and storage buffers at unaligned addresses.
-- Support for shaders that read memory through raw addresses.
+- Support for shaders that read memory through raw addresses: through the
+  runtime's window binding, or without it through the patched uam's
+  `o2nGlobal*` intrinsics and a compact memory-pool table.
 - Shorter code for comparisons, logic operations, byte shuffles,
   derivatives, constant buffer reads and small conditional blocks.
 - Texture reads are placed where their result is used, which needs fewer

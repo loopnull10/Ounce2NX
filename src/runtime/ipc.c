@@ -215,16 +215,17 @@ typedef struct {
        commands (the aud:u bridge and ldr:ro, below). SESS_PL: its "pl:u"
        session (and clones), whose Switch 2 commands are answered here.
        SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone).
+       SESS_BSD: its "bsd:s" or "bsd:u" session, whose clones it shares too.
        SESS_AOC: its "aoc:u" session (and clones) while DLC is served
        (aoc_command). */
     uint8_t kind;
-    /* SESS_FS: game references to this session beyond the first, one per
+    /* SESS_FS, SESS_BSD: game references to this session beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
        drops a reference; only the last close reaches the kernel. */
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_BSD, SESS_HID, SESS_AOC };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -266,6 +267,12 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+static uint32_t g_rom_trace_all;
+
+void o2n_ipc_set_rom_trace(bool all)
+{
+    __atomic_store_n(&g_rom_trace_all, all ? 1u : 0u, __ATOMIC_RELEASE);
+}
 /* The DLC served (o2n_ipc_set_dlc), NULL while none is. Reads of each
    DLC's image logged, and its 202 opens. */
 static const O2nDlcSet *g_dlc;
@@ -301,14 +308,16 @@ static const O2nDlcSet *dlc_served(void)
 }
 
 static char g_lang[8];
+static const char *g_lang_from;
 static uint32_t g_lang_logged;
 
-void o2n_ipc_set_language(const char *code)
+void o2n_ipc_set_language(const char *code, const char *from)
 {
     o2n_memset(g_lang, 0, sizeof(g_lang));
     for (size_t i = 0; code && code[i] && i < sizeof(g_lang) - 1; i++) {
         g_lang[i] = code[i];
     }
+    g_lang_from = from ? from : "settings";
     g_lang_logged = 0;
 }
 
@@ -332,8 +341,8 @@ static void desired_language(uint8_t *p)
     if (first) {
         if (g_lang[0]) {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"; the game is told "
-                     "\"%s\" (language)",
-                     got, g_lang);
+                     "\"%s\" (%s language)",
+                     got, g_lang, g_lang_from);
         } else {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"", got);
         }
@@ -691,8 +700,14 @@ static const Xarg k_xarg[] = {
        nn::applet::SetCpuBoostMode accepts only 0 and 2. Switch 1 am rejects
        2 with 128-506, and the SDK aborts on that. Switch 1's FastLoad (boost
        the CPU) is 1, as libnx names it (ApmCpuBoostMode_FastLoad). Its 2 is
-       a power-saving mode. */
-    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 1, "SetCpuBoostMode FastLoad"},
+       a power-saving mode.
+       It is sent as 0 (Disabled), not 1: Switch 1's boost mode runs the CPU
+       at 1785 MHz and the GPU at 76.8 MHz. Zelda: Ocarina of Time asks for
+       it at boot; the runtime's frame pacing reports then read the GPU at
+       77 MHz (EVT60 to EVT70), while sys-clk had 921 MHz for the title and
+       the CPU at 1785 MHz already. Without a clock tool, loads lose the
+       CPU boost. */
+    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 0, "SetCpuBoostMode FastLoad"},
 };
 
 static uint32_t g_xarg_logged; /* bit per k_xarg entry */
@@ -1617,11 +1632,55 @@ static void (*g_focus_hook)(int focus);
 static uint32_t g_am_lines;
 static int g_focus = -1;
 static int g_op_mode = -1, g_perf_mode = -1;
+static bool g_game_handheld; /* game_mode = handheld */
+
+void o2n_ipc_set_game_handheld(bool on)
+{
+    g_game_handheld = on;
+}
+
+/* GetOperationMode (5, a u8) and GetPerformanceMode (6, a u32) of am's common
+   state: handheld and normal are both 0. The answer at p is the game's copy;
+   am_note has read the console's mode from it before. */
+static void game_mode_answer(const O2nIpcCall *c, uint8_t *p)
+{
+    for (uint32_t i = 0; i < (c->req.cmd == 5 ? 1u : 4u); i++) {
+        p[i] = 0;
+    }
+}
 static int g_console_mode = O2N_CONSOLE_AUTO;
 
 int o2n_ipc_operation_mode(void)
 {
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
+}
+
+/* The console's own operation mode (am's GetOperationMode answer before
+   console_mode or game_mode rewrite it): the per-mode profiles follow it
+   (src/runtime/modeprof.c). Boot seeds it from the launcher's applet. */
+static int g_real_op_mode = -1;
+
+int o2n_ipc_real_operation_mode(void)
+{
+    return __atomic_load_n(&g_real_op_mode, __ATOMIC_ACQUIRE);
+}
+
+void o2n_ipc_seed_real_operation_mode(int mode)
+{
+    __atomic_store_n(&g_real_op_mode, mode, __ATOMIC_RELEASE);
+}
+
+/* GetOperationMode's answer as am gave it, before anything rewrites it. */
+static void am_note_real(const O2nIpcCall *c, const O2nIpcMsg *resp)
+{
+    if (c->iface != O2N_IF_AM_COMMON_STATE || c->local || !c->req.cmif || c->req.control ||
+        c->req.cmd != 5 || !resp || resp->result || !resp->payload || resp->payload_size < 1) {
+        return;
+    }
+    int v = resp->payload[0];
+    if (v == 0 || v == 1) {
+        __atomic_store_n(&g_real_op_mode, v, __ATOMIC_RELEASE);
+    }
 }
 
 void o2n_ipc_set_console_mode(int mode)
@@ -2183,6 +2242,36 @@ static void pl_entry(uint8_t *e, uint32_t type, uint32_t offset, uint32_t size)
     o2n_wr32(e + 8, size);
 }
 
+/* hid command 220, which the Switch 2 SDK sends when Zelda plays the ocarina
+   (a vibration call, by the commands around it): a Switch 1's hid closed
+   the game's session at its first one, the next vibration command then got
+   "session closed" and the game aborted with 2011-0301 (EVT74). Answered
+   here with success and no output; the request's first argument bytes are
+   logged once, to tell what it was. */
+static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    if (c->req.cmd != 220) {
+        return false;
+    }
+    if (!write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_NONE, 220, 9)) {
+        char words[8 * 9 + 1];
+        size_t at = 0, n = c->req.payload ? c->req.payload_size : 0;
+        words[0] = 0;
+        for (size_t i = 0; i + 4 <= n && i < 32; i += 4) {
+            o2n_snprintf(words + at, sizeof(words) - at, " %08x", o2n_rd32(c->req.payload + i));
+            at += 9;
+        }
+        O2N_INFO("ipc %s command 220 (Switch 2 only; a Switch 1's hid closes the session at it): "
+                 "answered here with success, nothing sent; its arguments:%s",
+                 c->name, words[0] ? words : " none");
+    }
+    c->local = true;
+    return true;
+}
+
 static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
 {
     uint32_t cmd = c->req.cmd;
@@ -2638,6 +2727,9 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
                      "mode %u) -> 0x%x",
                      c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
                      (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+        } else if (__atomic_load_n(&g_rom_trace_all, __ATOMIC_RELAXED)) {
+            /* ipc_trace all: one short line for each later read. */
+            O2N_INFO("romfs read 0x%lx+0x%lx", (unsigned long)off, (unsigned long)size);
         }
     } else if (__atomic_fetch_add(&g_dlc_reads_logged[slot], 1, __ATOMIC_RELAXED) < DLC_LOGS ||
                *result) {
@@ -2839,8 +2931,15 @@ bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn
    one session. The game's RomFS does not go through these sessions (the
    runtime serves fsp-srv 200). A close of a shared session (the close
    request and the CloseHandle that follows) drops one reference. The last
-   one closes it for real. */
-static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
+   one closes it for real.
+   bsd:s and bsd:u the same way: Zelda: Ocarina of Time's SDK cloned its
+   bsd:s session 9 times (10 sessions in bsdsocket). In one run bsdsocket
+   itself aborted with 2011-0102 (HIPC OutOfSessionMemory: no session left
+   in its server) during the game's start, and the whole console went to
+   Atmosphère's fatal screen; other programs (the FTP server) hold sessions
+   there too. The game is not meant to go on-line here; a blocking socket
+   call on the one session holds the game's other socket calls back. */
+static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap, bool bsd)
 {
     uint32_t h = c->handle, refs = 0;
     if (cap < 64 || !sess_alias_add(h, &refs)) {
@@ -2851,10 +2950,10 @@ static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
         return false;
     }
     c->local = true;
-    if (first_seen(O2N_IF_NONE, c->req.cmd, 8)) {
+    if (first_seen(O2N_IF_NONE, c->req.cmd + (bsd ? 16 : 0), 8)) {
         O2N_INFO("ipc %s: clone (control %u) answered with the same session, so the game holds "
-                 "one fsp-srv session in ams.mitm, not one per clone (%u extra references now)",
-                 c->name, c->req.cmd, refs);
+                 "one %s session, not one per clone (%u extra references now)",
+                 c->name, c->req.cmd, bsd ? "bsdsocket" : "fsp-srv (in ams.mitm)", refs);
     }
     return true;
 }
@@ -2976,9 +3075,43 @@ static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
     return true;
 }
 
+/* Switch 2 services a Switch 1 does not have and that the SDK can do without: a GetServiceHandle for
+   one waits in sm for ever (sm holds a request for a name nobody registered), so the runtime answers
+   it at once with sm's NotRegistered, and the SDK takes its own failure path.
+     auddmg:u  the audio device manager (nn::audio::devmgr::detail::InitializeImpl, reached from
+               nn::audio::ListVirtualInputDevices): on an error it returns 0xa99 and goes on.
+               Zelda: Ocarina of Time's main thread waited there with the screen black. */
+static const char *const k_s2_only_services[] = {"auddmg:u"};
+#define SM_RC_NOT_REGISTERED 0xE15u
+
+static bool sm_absent(O2nIpcCall *c, void *msg, size_t cap)
+{
+    bool absent = false;
+    for (unsigned k = 0; k < sizeof(k_s2_only_services) / sizeof(k_s2_only_services[0]); k++) {
+        absent |= o2n_strcmp(c->sm_name, k_s2_only_services[k]) == 0;
+    }
+    if (!absent || !c->req.tipc || cap < 12) {
+        return false;
+    }
+    /* A TIPC reply: the request's type, one data word (the result), no handles. */
+    uint8_t *b = (uint8_t *)msg;
+    o2n_memset(b, 0, 12);
+    o2n_wr32(b, c->req.type);
+    o2n_wr32(b + 4, 1);
+    o2n_wr32(b + 8, SM_RC_NOT_REGISTERED);
+    O2N_INFO("ipc sm: \"%s\" is a Switch 2 service a Switch 1 lacks; answered NotRegistered "
+             "(0x%x) at once instead of waiting in sm",
+             c->sm_name, SM_RC_NOT_REGISTERED);
+    c->local = true;
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
+    if (c->sm_get && sm_absent(c, msg, cap)) {
+        return true;
+    }
     /* The close request of a shared fsp-srv session: the session stays open
        for the game's other references (fs_clone). */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
@@ -2988,8 +3121,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     }
     uint8_t kind = c->parsed && c->req.cmif && !c->req.tipc ? sess_kind(c->handle) : SESS_PLAIN;
     c->fs = kind == SESS_FS;
-    if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
-        return fs_clone(c, msg, cap);
+    if ((kind == SESS_FS || kind == SESS_BSD) && c->req.control &&
+        (c->req.cmd == 2 || c->req.cmd == 4)) {
+        return fs_clone(c, msg, cap, kind == SESS_BSD);
     }
     /* A packed title's own data on fsp-srv before it is a domain (the domain
        form is below): never sent. */
@@ -3011,6 +3145,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     }
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
+    }
+    if (kind == SESS_HID && !c->req.control && !c->req.domain && c->req.cmd == 220) {
+        return hid_command(c, msg, cap);
     }
     if (kind == SESS_AOC) {
         if (c->req.domain || (c->req.control && c->req.cmd == 0)) {
@@ -3295,6 +3432,11 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_PL);
             } else if (o2n_strcmp(c->sm_name, "fsp-srv") == 0) {
                 sess_set_kind(h, SESS_FS);
+            } else if (o2n_strcmp(c->sm_name, "bsd:s") == 0 ||
+                       o2n_strcmp(c->sm_name, "bsd:u") == 0) {
+                sess_set_kind(h, SESS_BSD);
+            } else if (o2n_strcmp(c->sm_name, "hid") == 0) {
+                sess_set_kind(h, SESS_HID);
             } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && dlc_served()) {
                 sess_set_kind(h, SESS_AOC);
             }
@@ -3314,10 +3456,24 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
 
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
-        if (have_resp) {
+        /* The console's own mode, for the per-mode profiles: before
+           am_force_mode rewrites it. */
+        am_note_real(c, have_resp ? &resp : NULL);
+        /* game_mode = handheld (game.ini, the fork's key) wins over the
+           settings' console_mode: with it the console's own answers reach
+           am_note (o2n_ipc_operation_mode stays the console's mode) and
+           game_mode_answer below tells the game handheld, as before. */
+        if (have_resp && !g_game_handheld) {
             am_force_mode(c, msg, cap, &resp);
         }
         am_note(c, have_resp ? &resp : NULL);
+        if (g_game_handheld && have_resp && result == 0 && !c->local &&
+            c->iface == O2N_IF_AM_COMMON_STATE && c->req.cmif && !c->req.control &&
+            (c->req.cmd == 5 || c->req.cmd == 6) && resp.payload && resp.payload_size >= 4 &&
+            resp.payload >= (const uint8_t *)msg &&
+            resp.payload + 4 <= (const uint8_t *)msg + cap) {
+            game_mode_answer(c, (uint8_t *)msg + (resp.payload - (const uint8_t *)msg));
+        }
     }
     if (trace_mode == O2N_TRACE_OFF) {
         uint32_t a, b;

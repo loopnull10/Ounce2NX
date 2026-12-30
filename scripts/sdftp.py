@@ -144,10 +144,16 @@ Commands:
                                     <folder>/packed: tools/host/o2n_romfs_pack.py)
                                     and copy the pack, a few big files, to
                                     romfs.o2n-pack beside the card's romfs
-                                    folder, which it replaces. The profile's
-                                    movie_pack and pictures take the
-                                    originals' place, which then are left out
-                                    (always packed). A file of 4 GiB or more
+                                    folder, which it replaces (parts already
+                                    there are kept: a pack of an older index
+                                    format gets only its new index). The
+                                    profile's movie_pack and pictures take
+                                    the originals' place, which then are left
+                                    out (always packed). Without room for the
+                                    pack in the work folder, a pack without
+                                    such files is read from the romfs folder
+                                    as it is copied (over FTP or to a mounted
+                                    card). A file of 4 GiB or more
                                     (FAT32 cannot store it) goes as
                                     <name>.o2n-parts/0, 1, ..., which the
                                     runtime reads as one file; over USB each
@@ -210,8 +216,10 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import struct
 import sys
+import tempfile
 import time
 from ftplib import Error as FtpError, error_temp
 
@@ -428,21 +436,56 @@ def clear_other_pack(card, local, sizes, pdest, tree, full):
         card.put_bytes(b"", "%s/%s" % (pdest, mark), quiet=True)
 
 
+def romfs_pack_room(local, need):
+    """Whether the pack can be written to local, in the work folder: the
+    folder, or the nearest one above it that is there, can be written to and
+    has room for need bytes, less a pack already there."""
+    at = os.path.abspath(local)
+    while not os.path.isdir(at):
+        up = os.path.dirname(at)
+        if up == at:
+            return False
+        at = up
+    if not os.access(at, os.W_OK):
+        return False
+    have = 0
+    if os.path.isdir(local):
+        have = sum(os.path.getsize(os.path.join(local, n)) for n in os.listdir(local))
+    return shutil.disk_usage(at).free + have >= need + (1 << 30)
+
+
 def push_romfs_pack(card, src, dest, full, skip=(), packs=None):
     """Packs the RomFS folder src into the work folder (made again only when
     the folder or a pack of converted files changed) and copies the pack to
     the card: its parts, then its index (a pack without one is never
     served), then takes the folder form of this version off the card, which
-    it replaces."""
+    it replaces. With no room or no write access there, the parts of a pack
+    without converted files (packs) are read straight from the folder as
+    they are copied (a copy to an FTP or mounted card)."""
     pk = romfs_pack_mod()
     local = pack_place(dest)
-    try:
-        sizes, written = pk.build(src, local, log=lambda m: print(m, flush=True), skip=skip,
-                                  hear=getattr(card, "hear", None), **(packs or {}))
-    except (pk.Error, OSError) as e:
-        die("packing %s: %s" % (src, e))
-    if not written:
-        print("romfs pack: %s is up to date" % local, flush=True)
+    stream = index_data = None
+    if not packs:
+        try:
+            sizes, index_data, stream_parts = pk.plan(src, skip=skip)
+        except (pk.Error, OSError) as e:
+            die("packing %s: %s" % (src, e))
+        if not romfs_pack_room(local, sum(sizes)):
+            if isinstance(card, o2n_card.GioCard):
+                die("no room or no write access for the packed RomFS in %s (%.1f GiB); free "
+                    "some, or copy over FTP or to a mounted card, which need none" %
+                    (local, sum(sizes) / (1 << 30)))
+            print("romfs pack: no room or no write access in %s: the parts are read from %s "
+                  "as they are copied" % (local, src), flush=True)
+            stream = stream_parts
+    if not stream:
+        try:
+            sizes, written = pk.build(src, local, log=lambda m: print(m, flush=True), skip=skip,
+                                      hear=getattr(card, "hear", None), **(packs or {}))
+        except (pk.Error, OSError) as e:
+            die("packing %s: %s" % (src, e))
+        if not written:
+            print("romfs pack: %s is up to date" % local, flush=True)
     old = os.path.join(os.path.dirname(os.path.normpath(src)), ROMFS_PACK_DIR)
     if os.path.isfile(os.path.join(old, ROMFS_PACK_INDEX)):
         print("romfs pack: %s is from an earlier version and no longer used: it can be deleted" %
@@ -450,7 +493,17 @@ def push_romfs_pack(card, src, dest, full, skip=(), packs=None):
     pdest = dest + ROMFS_PACK_SUFFIX
     index = pdest + "/" + ROMFS_PACK_INDEX
     local_index = os.path.join(local, ROMFS_PACK_INDEX)
-    if card.lasting:
+    if stream:
+        fd, local_index = tempfile.mkstemp(prefix="o2n-romfs-index-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(index_data)
+        # An index that does not describe the new parts goes first: a copy
+        # that stops part way then leaves no index, and the runtime serves
+        # nothing.
+        if card.exists(index) and not card.same(local_index, 0, os.path.getsize(local_index),
+                                                index, True):
+            card.remove(index)
+    elif card.lasting:
         with open(os.path.join(local, pk.RECORD)) as f:
             clear_other_pack(card, local, sizes, pdest, json.load(f)["tree"], full)
     total = sum(sizes)
@@ -460,9 +513,16 @@ def push_romfs_pack(card, src, dest, full, skip=(), packs=None):
     t_start = time.time()
     done = 0
     for k, size in enumerate(sizes):
-        done += put_retrying(card, os.path.join(local, str(k)), "%s/%d" % (pdest, k), full, 0,
-                             size, done, total, "part %d" % k)
+        part = stream[k] if stream else os.path.join(local, str(k))
+        done += put_retrying(card, part, "%s/%d" % (pdest, k), full, 0, size, done, total,
+                             "part %d" % k)
+    if stream:
+        for name in card.list(pdest):
+            if name.isdigit() and int(name) >= len(sizes):
+                card.remove("%s/%s" % (pdest, name))  # a part of an earlier, larger pack
     card.put(local_index, index, full=True)
+    if stream:
+        os.unlink(local_index)
     if card.is_dir(dest):
         print("  removing the RomFS folder %s (the pack replaces it)" % dest, flush=True)
         card.remove_tree(dest)
@@ -817,7 +877,7 @@ def cmd_ls(card, args):
 MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff", "zram_parallel", "gpu_map_headroom_mib",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
                "gpu_map_first",
-               "shader_prefetch_mib")
+               "shader_prefetch_mib", "game_cores", "runtime_threads", "gpu_driver_mib")
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
@@ -968,15 +1028,21 @@ def read_discard_pool(path):
 
 
 def read_barrier_l2(path):
-    """The profile's 'gpu_barrier_l2 = on|off|alternate' value, or None."""
+    """The profile's 'gpu_barrier_l2 = on|off|alternate|waits|compute [keys]'
+    value, or None. compute may name up to 8 compute shaders (16 hex digits)."""
     lines = read_key_lines(path, "gpu_barrier_l2")
     if not lines:
         return None
     at, v = lines[-1]
-    v = v.strip()
-    if v not in ("on", "off", "alternate"):
-        die("%s: gpu_barrier_l2 must be on, off or alternate" % at)
-    return v
+    words = v.replace(",", " ").split()
+    keys = words[1:]
+    if (not words or words[0] not in ("on", "off", "alternate", "waits", "compute")
+            or (keys and words[0] != "compute") or len(keys) > 8
+            or any(len(k) != 16 or any(c not in "0123456789abcdefABCDEF" for c in k)
+                   for k in keys)):
+        die("%s: gpu_barrier_l2 must be on, off, alternate, waits or compute (then up to 8 "
+            "compute shaders, 16 hex digits each)" % at)
+    return " ".join(words)
 
 
 def read_bind_cache(path):
@@ -1123,6 +1189,233 @@ def read_tiled_cache(path):
     return v
 
 
+def read_zcull(path):
+    """The profile's 'gpu_zcull = all|main|off|on' value, or None (o2n/config.h: all and on
+    are the same, main keeps it on the queue that presents only)."""
+    lines = read_key_lines(path, "gpu_zcull")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("all", "main", "off", "on"):
+        die("%s: gpu_zcull must be all, main, off or on" % at)
+    return v
+
+
+def read_trails(path):
+    """The profile's 'gpu_trails = on|off|mesh' value, or None."""
+    lines = read_key_lines(path, "gpu_trails")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off", "mesh"):
+        die("%s: gpu_trails must be on, off or mesh" % at)
+    return v
+
+
+def read_compute_wait(path):
+    """The profile's 'gpu_compute_wait = off|on|alternate|draws' value, or None."""
+    lines = read_key_lines(path, "gpu_compute_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate", "draws"):
+        die("%s: gpu_compute_wait must be off, on, alternate or draws" % at)
+    return v
+
+
+def read_cond_wait(path):
+    """The profile's 'gpu_cond_wait = off|on|needed|stores' value, or None."""
+    lines = read_key_lines(path, "gpu_cond_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "needed", "stores"):
+        die("%s: gpu_cond_wait must be off, on, needed or stores" % at)
+    return v
+
+
+def read_clear_known(path):
+    """The profile's 'gpu_clear_known = off|probe|on' value, or None."""
+    lines = read_key_lines(path, "gpu_clear_known")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "probe", "on"):
+        die("%s: gpu_clear_known must be off, probe or on" % at)
+    return v
+
+
+def read_flow_half(path, key="gpu_flow_half"):
+    """The profile's '<key> = off|on|quarter' value (gpu_flow_half,
+    gpu_fog_light_half), or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "quarter"):
+        die("%s: %s must be off, on or quarter" % (at, key))
+    return v
+
+
+def read_data_invalidate(path):
+    """The profile's 'gpu_data_invalidate = off|on|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_data_invalidate")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate"):
+        die("%s: gpu_data_invalidate must be off, on or alternate" % at)
+    return v
+
+
+def read_mesh_batch(path):
+    """The profile's 'gpu_mesh_batch = off|on|alternate' value (None without) and its
+    'gpu_mesh_batch_tasks = <key> ...' keys."""
+    mode, keys = None, []
+    lines = read_key_lines(path, "gpu_mesh_batch")
+    if lines:
+        at, mode = lines[-1]
+        mode = mode.strip()
+        if mode not in ("off", "on", "alternate"):
+            die("%s: gpu_mesh_batch must be off, on or alternate" % at)
+    for at, v in read_key_lines(path, "gpu_mesh_batch_tasks"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_mesh_batch_tasks takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 32:
+        die("%s: gpu_mesh_batch_tasks lists %d keys (32 at most)" % (path, len(keys)))
+    return mode, keys
+
+
+def read_mesh_hidden(path):
+    """The profile's 'gpu_mesh_hidden = off|on|alternate' value (None without) and its
+    'gpu_mesh_hidden_shaders = <key> ...' keys."""
+    mode, keys = None, []
+    lines = read_key_lines(path, "gpu_mesh_hidden")
+    if lines:
+        at, mode = lines[-1]
+        mode = mode.strip()
+        if mode not in ("off", "on", "alternate"):
+            die("%s: gpu_mesh_hidden must be off, on or alternate" % at)
+    for at, v in read_key_lines(path, "gpu_mesh_hidden_shaders"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_mesh_hidden_shaders takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 32:
+        die("%s: gpu_mesh_hidden_shaders lists %d keys (32 at most)" % (path, len(keys)))
+    return mode, keys
+
+
+def read_light_cap(path):
+    """The profile's 'gpu_light_cap = off|count|<n>|<n> alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_light_cap")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = " ".join(v.split())
+    w = v.split()
+    if v not in ("off", "count") and not (
+            w and w[0].isdigit() and 1 <= int(w[0]) <= 64 and w[1:] in ([], ["alternate"])):
+        die("%s: gpu_light_cap must be off, count, a number from 1 to 64, or such a number and "
+            "alternate" % at)
+    return v
+
+
+def read_game_mode(path):
+    """The profile's 'game_mode = console|handheld' value, or None."""
+    lines = read_key_lines(path, "game_mode")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("console", "handheld"):
+        die("%s: game_mode must be console or handheld" % at)
+    return v
+
+
+def read_memory_pack(path):
+    """The profile's 'memory_pack = on|off|own' value, or None."""
+    lines = read_key_lines(path, "memory_pack")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off", "own"):
+        die("%s: memory_pack must be on, off or own" % at)
+    return v
+
+
+def read_skip_shadow(path):
+    """The profile's 'gpu_skip_shadow = off|on|<size> ...' value (up to 4 sizes, 64 to 8192), or None."""
+    lines = read_key_lines(path, "gpu_skip_shadow")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = " ".join(v.split())
+    sizes = v.split(" ")
+    if v not in ("off", "on") and not (1 <= len(sizes) <= 4 and
+                                       all(s.isdigit() and 64 <= int(s) <= 8192 for s in sizes)):
+        die("%s: gpu_skip_shadow must be off, on, or up to 4 sizes from 64 to 8192" % at)
+    return v
+
+
+def read_fog_grid(path):
+    """The profile's 'gpu_fog_grid = off|50..90|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_fog_grid")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "alternate") and not (v.isdigit() and 50 <= int(v) <= 90):
+        die("%s: gpu_fog_grid must be off, 50 to 90 or alternate" % at)
+    return v
+
+
+def read_depth_equal(path):
+    """The profile's 'gpu_depth_equal = equal|lequal' value, or None."""
+    lines = read_key_lines(path, "gpu_depth_equal")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("equal", "lequal"):
+        die("%s: gpu_depth_equal must be equal or lequal" % at)
+    return v
+
+
+def read_on_off(path, key):
+    """The profile's '<key> = on|off' value, or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: %s must be on or off" % (at, key))
+    return v
+
+
+def read_number(path, key, hi):
+    """The profile's '<key> = <n>' value (0..hi), or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or int(v) > hi:
+        die("%s: %s must be 0 to %d" % (at, key, hi))
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -1132,6 +1425,18 @@ def read_cached_pools(path):
     v = v.strip()
     if v not in ("uncached", "cached"):
         die("%s: gpu_cached_pools must be uncached or cached" % at)
+    return v
+
+
+def read_pool_parts(path):
+    """The profile's 'gpu_pool_parts = <MiB>' value (16..4096), or None."""
+    lines = read_key_lines(path, "gpu_pool_parts")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or not 16 <= int(v) <= 4096:
+        die("%s: gpu_pool_parts must be a size in MiB, 16 to 4096" % at)
     return v
 
 
@@ -1192,17 +1497,48 @@ def read_bisect(path):
     return keys, ms
 
 
-def read_skip(path):
-    """The profile's 'gpu_skip = <key> ...' keys (docs/profile.md); [] without."""
-    keys = []
+def read_skip(path, opts=()):
+    """The profile's 'gpu_skip = [@<option>] <key> ...' keys
+    (docs/engine-switches.md): (the keys without an option, {option: its
+    keys} in the order the options come); an option must be declared above.
+    64 keys at most in all."""
+    names = [o.split()[0] for o in opts]
+    keys, by_opt = [], {}
     for at, v in read_key_lines(path, "gpu_skip"):
-        for w in v.replace(",", " ").split():
+        words = v.replace(",", " ").split()
+        opt = None
+        if words and words[0].startswith("@"):
+            opt = words.pop(0)[1:]
+            if opt not in names:
+                die("%s: gpu_skip names option %s, which no option line above declares"
+                    % (at, opt))
+            if not words:
+                die("%s: gpu_skip = @%s takes one key at least" % (at, opt))
+        for w in words:
             if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
-                die("%s: gpu_skip takes 16-digit shader keys" % at)
-            keys.append(w.lower())
-    if len(keys) > 64:
-        die("%s: gpu_skip lists %d keys (64 at most)" % (path, len(keys)))
-    return keys
+                die("%s: gpu_skip takes [@<option>] then 16-digit shader keys" % at)
+            (by_opt.setdefault(opt, []) if opt else keys).append(w.lower())
+    n = len(keys) + sum(len(k) for k in by_opt.values())
+    if n > 64:
+        die("%s: gpu_skip lists %d keys (64 at most)" % (path, n))
+    return keys, by_opt
+
+
+def read_mesh_thin(path):
+    """The profile's 'gpu_mesh_thin = <n> <key> ...' lines (docs/profile.md) as [(n, [keys])]."""
+    out, total = [], 0
+    for at, v in read_key_lines(path, "gpu_mesh_thin"):
+        w = v.replace(",", " ").split()
+        if len(w) < 2 or not w[0].isdigit() or not 2 <= int(w[0]) <= 255:
+            die("%s: gpu_mesh_thin takes a number from 2 to 255, then mesh shader keys" % at)
+        for k in w[1:]:
+            if len(k) != 16 or any(c not in "0123456789abcdefABCDEF" for c in k):
+                die("%s: gpu_mesh_thin takes 16-digit shader keys" % at)
+        out.append((int(w[0]), [k.lower() for k in w[1:]]))
+        total += len(w) - 1
+    if total > 64:
+        die("%s: gpu_mesh_thin lists %d keys (64 at most)" % (path, total))
+    return out
 
 
 def read_marks(path):
@@ -1226,7 +1562,6 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_kick_split", ("on", "off")),
                ("gpu_dry_fence", ("on", "off")),
                ("gpu_replay_rare", ("on", "off")),
-               ("gpu_zcull", ("all", "main", "off")),
                ("gpu_target_barrier", ("on", "off", "alternate")),
                ("gpu_swapchain_images", ("game", "2", "3", "4")),
                ("picture_pack", ("off", "on")),
@@ -1529,6 +1864,40 @@ def read_present_gate_keep(path, gate):
     if keys and not gate:
         die("%s: present_gate_keep needs a present_gate line" % lines[0][0])
     return keys
+
+
+CUBE_REG = r"([0-9]|1[0-9]|2[0-8])"
+CUBE_FACES_RE = re.compile(
+    r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} w([0-9]|1[0-5]) w" + CUBE_REG +
+    " w" + CUBE_REG + " x" + CUBE_REG + r"( .*)?")
+CUBE_EVERY_MAX = 60  # O2N_CUBE_EVERY_MAX
+
+
+def read_cube_faces(path):
+    """The profile's 'cube_faces = ...' line and 'gpu_probe_every = <n> [alternate]'
+    value (include/o2n/cubefaces.h and include/o2n/config.h), each or None."""
+    lines = read_key_lines(path, "cube_faces")
+    if len(lines) > 1:
+        die("%s: a second cube_faces line; the runtime takes one" % lines[1][0])
+    hook = None
+    for at, v in lines:
+        m = CUBE_FACES_RE.fullmatch(v)
+        if not m or int(m.group(1), 16) % 4 or len(set(m.groups()[1:5])) != 4:
+            die("%s: cube_faces must be '<module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> "
+                "[note]' with a 4-aligned offset and four different registers, 0 to 15 for "
+                "the first and 0 to 28 for the others" % at)
+        hook = v
+    every = None
+    for at, v in read_key_lines(path, "gpu_probe_every"):
+        w = v.split()
+        if not w or not w[0].isdigit() or not 1 <= int(w[0]) <= CUBE_EVERY_MAX or \
+                w[1:] not in ([], ["alternate"]) or (len(w) == 2 and int(w[0]) == 1):
+            die("%s: gpu_probe_every must be 1 to %d, above 1 also with 'alternate'" %
+                (at, CUBE_EVERY_MAX))
+        if int(w[0]) > 1 and not hook:
+            die("%s: gpu_probe_every above 1 needs a cube_faces line" % at)
+        every = v
+    return hook, every
 
 
 HOLD_PCT = r"([0-9]{1,4})(?:\.([0-9]))?"
@@ -1886,7 +2255,9 @@ def push_exefs(card, exefs, game, version, hide=()):
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
     print("ExeFS -> %s" % dest)
     for m in files:
-        card.put(os.path.join(exefs, m), dest + "/" + m, full=True)
+        sys.path.insert(0, os.path.join(REPO, "tools", "host"))
+        from o2n_zbic import prepared_path
+        card.put(prepared_path(os.path.join(exefs, m)), dest + "/" + m, full=True)
 
 
 def cmd_push_exefs(card, args):
@@ -2194,6 +2565,15 @@ def ini_text(profile, exefs=None):
                  "(include/o2n/gfx.h).\n")
         info += "scene_gpu_time = %s\n" % sgt
         print("game.ini: scene GPU time at %s" % sgt.split()[0])
+    hook, every = read_cube_faces(profile)
+    if hook:
+        info += "# Where the game picks the environment map's faces (include/o2n/cubefaces.h).\n"
+        info += "cube_faces = %s\n" % hook
+        print("game.ini: environment map at %s" % hook.split()[0])
+    if every:
+        info += "# One frame in how many draws an environment map face (include/o2n/config.h).\n"
+        info += "gpu_probe_every = %s\n" % every
+        print("game.ini: gpu_probe_every = %s" % every)
     samples = read_stall_samples(profile)
     if samples:
         info += "# When the stall report samples a presenting game (docs/profile.md).\n"
@@ -2277,11 +2657,212 @@ def ini_text(profile, exefs=None):
         info += "# Whether the game's tiled cache actions reach the GPU (docs/profile.md).\n"
         info += "gpu_tiled_cache = %s\n" % tc
         print("game.ini: gpu_tiled_cache = %s" % tc)
+    ts = int(str(prof.get("temporary_storage_size") or 0), 0)
+    if ts:
+        info += ("# nn::fs temporary storage the runtime makes before game entry (the game mounts\n"
+                 "# it at boot): the profile's temporary_storage_size, also in the title's NACP.\n")
+        info += "temporary_storage = 0x%x\n" % ts
+        print("game.ini: temporary_storage = 0x%x" % ts)
+    zc = read_zcull(profile)
+    if zc:
+        info += "# Whether the game's queues use the GPU's Zcull (o2n/config.h).\n"
+        info += "gpu_zcull = %s\n" % zc
+        print("game.ini: gpu_zcull = %s" % zc)
+    tr = read_trails(profile)
+    if tr:
+        info += "# Whether the runtime's compute and mesh trails run on the GPU (o2n/config.h).\n"
+        info += "gpu_trails = %s\n" % tr
+        print("game.ini: gpu_trails = %s" % tr)
+    cw = read_compute_wait(profile)
+    if cw:
+        info += "# Whether draws and dispatches wait for compute work no barrier waited for (o2n/config.h).\n"
+        info += "gpu_compute_wait = %s\n" % cw
+        print("game.ini: gpu_compute_wait = %s" % cw)
+    cdw = read_cond_wait(profile)
+    if cdw:
+        info += "# Whether conditional rendering waits for the counters it compares (o2n/config.h).\n"
+        info += "gpu_cond_wait = %s\n" % cdw
+        print("game.ini: gpu_cond_wait = %s" % cdw)
+    cps = read_on_off(profile, "gpu_copy_sync")
+    if cps:
+        info += "# Whether each run of copies is fenced against the 3D engine (o2n/config.h).\n"
+        info += "gpu_copy_sync = %s\n" % cps
+        print("game.ini: gpu_copy_sync = %s" % cps)
+    deq = read_depth_equal(profile)
+    if deq:
+        info += "# The depth test of draws that test depth equal without writing it (o2n/config.h).\n"
+        info += "gpu_depth_equal = %s\n" % deq
+        print("game.ini: gpu_depth_equal = %s" % deq)
+    mpk = read_memory_pack(profile)
+    if mpk:
+        info += "# Which of the game's memory is packed when little is free (o2n/config.h).\n"
+        info += "memory_pack = %s\n" % mpk
+        print("game.ini: memory_pack = %s" % mpk)
+    for key, hi, note in (("memory_pack_steady", 1024,
+                           "MiB free below which packing goes on between the passes, 0 for never"),
+                          ("memory_pack_card", 1024,
+                           "MiB of a file on the SD card for packed memory, 0 for none"),
+                          ("memory_pack_card_below", 1024,
+                           "MiB free below which that file is written in play, 0 for always"),
+                          ("memory_oom_wait", 120,
+                           "Seconds a thread waits for memory, 0 for 2 in the exception"),
+                          ("memory_game_budget_mib", 16384,
+                           "MiB the game may map itself before it is told none is free, "
+                           "0 for no budget"),
+                          ("memory_used_trim_mib", 64,
+                           "MiB off the used and total memory the game is told of "
+                           "(the runtime's own growth)"),
+                          ("memory_backoff_ms", 60000,
+                           "How long reclaim packing or service passes that found nothing stay off"),
+                          ("gpu_map_headroom_mib", 1024,
+                           "MiB left free for the game when lazy memory is mapped for the GPU"),
+                          ("gpu_map_small_headroom_mib", 1024,
+                           "The same for GPU maps of 1 MiB or less"),
+                          ("gpu_map_buffer_headroom_mib", 1024,
+                           "MiB left free when a buffer whose window finds no room gets a "
+                           "block of its own, 0 for none"),
+                          ("gpu_pool_share_kib", 4096,
+                           "Window of the GPU blocks small pools share, 0 for none"),
+                          ("memory_reserve_mib", 256,
+                           "MiB held for maps that find no memory, 0 for none")):
+        v = read_number(profile, key, hi)
+        if v is not None:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
+    pb = read_choice(profile, "memory_pack_burst", ("off", "on", "urgent", "auto"))
+    if pb:
+        info += "# Whether packing goes on without rests while the free memory falls fast " \
+                "(o2n/config.h).\n"
+        info += "memory_pack_burst = %s\n" % pb
+        print("game.ini: memory_pack_burst = %s" % pb)
+    pw = read_on_off(profile, "memory_pack_windows")
+    if pw:
+        info += "# Whether packing takes what GPU window blocks without textures leave " \
+                "(o2n/config.h).\n"
+        info += "memory_pack_windows = %s\n" % pw
+        print("game.ini: memory_pack_windows = %s" % pw)
+    for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
+                      ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
+                      ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "
+                                        "not finite position are dropped"),
+                      ("gpu_mesh_cond", "Whether a mesh draw the game's condition rejects "
+                                        "launches no mesh workgroups"),
+                      ("gpu_draw_timing", "Whether one frame in 150 is timed draw by draw")):
+        v = read_on_off(profile, key)
+        if v:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
+    ss = read_skip_shadow(profile)
+    if ss:
+        info += "# Draws into square depth-only targets of these sizes (shadow maps) are left out (o2n/config.h).\n"
+        info += "gpu_skip_shadow = %s\n" % ss
+        print("game.ini: gpu_skip_shadow = %s" % ss)
+    fg = read_fog_grid(profile)
+    if fg:
+        info += "# The fog volumes' cells, in per cent of the game's each way (o2n/config.h).\n"
+        info += "gpu_fog_grid = %s\n" % fg
+        print("game.ini: gpu_fog_grid = %s" % fg)
+    qt = read_on_off(profile, "gpu_queue_times")
+    if qt:
+        info += "# Whether the timed frames have GPU timestamps on every queue (o2n/config.h).\n"
+        info += "gpu_queue_times = %s\n" % qt
+        print("game.ini: gpu_queue_times = %s" % qt)
+    fh = read_flow_half(profile)
+    if fh:
+        info += "# How often the low mist's velocity is made: on, in every other frame (o2n/config.h).\n"
+        info += "gpu_flow_half = %s\n" % fh
+        print("game.ini: gpu_flow_half = %s" % fh)
+    flh = read_flow_half(profile, "gpu_fog_light_half")
+    if flh:
+        info += "# How often the fog's light step runs: on, in every other frame (o2n/config.h).\n"
+        info += "gpu_fog_light_half = %s\n" % flh
+        print("game.ini: gpu_fog_light_half = %s" % flh)
+    bw = read_on_off(profile, "gpu_black_watch")
+    if bw:
+        info += "# Whether every frame is checked for black in nine places (o2n/config.h).\n"
+        info += "gpu_black_watch = %s\n" % bw
+        print("game.ini: gpu_black_watch = %s" % bw)
+    ck = read_clear_known(profile)
+    if ck:
+        info += "# What happens to a conditional clear known to be false (o2n/config.h).\n"
+        info += "gpu_clear_known = %s\n" % ck
+        print("game.ini: gpu_clear_known = %s" % ck)
+    di = read_data_invalidate(profile)
+    if di:
+        info += "# Whether data invalidations leave the instruction cache alone (o2n/config.h).\n"
+        info += "gpu_data_invalidate = %s\n" % di
+        print("game.ini: gpu_data_invalidate = %s" % di)
+    mb, mbkeys = read_mesh_batch(profile)
+    if mb:
+        info += "# Whether mesh draws' compute steps run in batches, and the task shaders that\n"
+        info += "# launch at most one mesh workgroup a thread (o2n/config.h).\n"
+        info += "gpu_mesh_batch = %s\n" % mb
+        info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
+                        for i in range(0, len(mbkeys), 4))
+        print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb, len(mbkeys)))
+    mbi = read_choice(profile, "gpu_mesh_batch_ind", ("off", "on", "alternate"))
+    if mbi:
+        info += "# Whether indirect mesh draws join the batches too (o2n/config.h).\n"
+        info += "gpu_mesh_batch_ind = %s\n" % mbi
+        print("game.ini: gpu_mesh_batch_ind = %s" % mbi)
+    mci = read_choice(profile, "gpu_mesh_cond_ind", ("off", "on", "alternate"))
+    if mci:
+        info += "# Whether indirect mesh draws without a task shader follow the game's condition\n"
+        info += "# in their compute steps too (o2n/config.h).\n"
+        info += "gpu_mesh_cond_ind = %s\n" % mci
+        print("game.ini: gpu_mesh_cond_ind = %s" % mci)
+    mes = read_choice(profile, "gpu_mesh_empty_skip", ("off", "on", "alternate"))
+    if mes:
+        info += "# Whether an indirect mesh draw with no workgroup to run skips the mesh body in\n"
+        info += "# the one it runs anyway (o2n/config.h).\n"
+        info += "gpu_mesh_empty_skip = %s\n" % mes
+        print("game.ini: gpu_mesh_empty_skip = %s" % mes)
+    for at, v in read_key_lines(profile, "tex_bind_convert"):
+        if v not in ("on", "off"):
+            die("%s: tex_bind_convert must be on or off" % at)
+        info += "tex_bind_convert = %s\n" % v
+        print("game.ini: tex_bind_convert = %s" % v)
+    for at, v in read_key_lines(profile, "gpu_mesh_light"):
+        if v not in ("on", "off", "alternate"):
+            die("%s: gpu_mesh_light must be off, on or alternate" % at)
+        info += "gpu_mesh_light = %s\n" % v
+        print("game.ini: gpu_mesh_light = %s" % v)
+    mh, mhkeys = read_mesh_hidden(profile)
+    if mh:
+        info += "# Whether the listed mesh shaders leave out the light of vertices no pixel shows\n"
+        info += "# (o2n/config.h).\n"
+        info += "gpu_mesh_hidden = %s\n" % mh
+        info += "".join("gpu_mesh_hidden_shaders = %s\n" % " ".join(mhkeys[i:i + 4])
+                        for i in range(0, len(mhkeys), 4))
+        print("game.ini: gpu_mesh_hidden = %s, %d mesh shader(s)" % (mh, len(mhkeys)))
+    lc = read_light_cap(profile)
+    if lc:
+        info += "# The most clustered lights a pixel of a light loop takes (o2n/config.h).\n"
+        info += "gpu_light_cap = %s\n" % lc
+        print("game.ini: gpu_light_cap = %s" % lc)
+    gm = read_game_mode(profile)
+    if gm:
+        info += "# The console mode the game is told (o2n/config.h).\n"
+        info += "game_mode = %s\n" % gm
+        print("game.ini: game_mode = %s" % gm)
+    rb = read_on_off(profile, "gpu_readback_cached")
+    if rb:
+        info += "# Whether a picture the game reads back is cached for the CPU (o2n/config.h).\n"
+        info += "gpu_readback_cached = %s\n" % rb
+        print("game.ini: gpu_readback_cached = %s" % rb)
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    pp = read_pool_parts(profile)
+    if pp:
+        info += ("# Lazy-memory pools this large get partial GPU blocks when the game asks for\n"
+                 "# their address (docs/profile.md).\n")
+        info += "gpu_pool_parts = %s\n" % pp
+        print("game.ini: gpu_pool_parts = %s" % pp)
     up = read_uncached_pools(profile)
     if up:
         info += "# How the GPU maps the game's GPU-uncached memory pools (docs/profile.md).\n"
@@ -2345,12 +2926,24 @@ def ini_text(profile, exefs=None):
             info += "gpu_bisect_ms = %d\n" % bms
         print("game.ini: gpu_bisect with %d shader(s)%s" %
               (len(bkeys), ", %d ms a phase" % bms if bms else ""))
-    skeys = read_skip(profile)
+    skeys, sopt = read_skip(profile, options)
     if skeys:
         info += "# A diagnostic: shaders whose work is left out (docs/profile.md).\n"
         info += "".join("gpu_skip = %s\n" % " ".join(skeys[i:i + 16])
                         for i in range(0, len(skeys), 16))
         print("game.ini: gpu_skip with %d shader(s)" % len(skeys))
+    if sopt:
+        info += "# Shaders whose work is left out while their option is on (docs/engine-switches.md).\n"
+        info += "".join("gpu_skip = @%s %s\n" % (o, " ".join(ks[i:i + 16]))
+                        for o, ks in sopt.items() for i in range(0, len(ks), 16))
+        print("game.ini: gpu_skip with %s" % ", ".join(
+            "%d shader(s) under option %s" % (len(ks), o) for o, ks in sopt.items()))
+    thin = read_mesh_thin(profile)
+    if thin:
+        info += "# Mesh shaders that draw one of every n of their workgroups (docs/engine-switches.md).\n"
+        info += "".join("gpu_mesh_thin = %d %s\n" % (n, " ".join(ks[i:i + 16]))
+                        for n, ks in thin for i in range(0, len(ks), 16))
+        print("game.ini: gpu_mesh_thin with %d shader(s)" % sum(len(ks) for _n, ks in thin))
     marks = read_marks(profile)
     if marks:
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
@@ -3204,12 +3797,17 @@ def cmd_set(card, args):
         else:
             pat = re.compile(r"\s*%s\s*=" % re.escape(key))
             new = "%s = %s" % (key, value)
-        hits = [i for i, l in enumerate(lines) if pat.match(l + " ")]
+        # The base keys only: every line after a section header ([docked],
+        # [handheld], ...) is that section's.
+        base = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+        hits = [i for i, l in enumerate(lines[:base]) if pat.match(l + " ")]
         if hits:
             lines[hits[0]] = new
             lines = [l for i, l in enumerate(lines) if i not in hits[1:]]
         else:
-            lines.append(new)
+            while base and not lines[base - 1].strip():
+                base -= 1
+            lines.insert(base, new)
         print("  %s" % new)
     card.put_bytes(("\n".join(lines) + "\n").encode(), remote)
 

@@ -39,6 +39,7 @@ without it they stay off. Then edit `.env`:
 | `make` | `build/o2n-game.nso` (the runtime) and `build/Ounce2NX.nro` (the settings app). The runtime's log names it by its build ID, so titles need building again only when its code changed |
 | `make shader-tools` | uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
 | `make gui` | the desktop app, `build/gui/ounce2nx-gui` |
+| `make romfs-tools` | `build/host/o2n_romfs_image`, the RomFS image writer for large games ([romfs.md](romfs.md); needs a C compiler) |
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` (needs its shader pack) |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-public` | checks the tree for keys, game files and local paths |
@@ -93,3 +94,26 @@ macOS).
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |
 | "No game files for this title" | copy the game (`sdftp.py push-game`) |
+
+## Host compatibility tests
+
+With Unicorn in a Python environment, `python3 -m unittest discover -s tests`
+executes generated CASP stubs over register aliases, SP and NZCV.
+The Python tests also cover ZBIC preparation, shader dictionaries, the
+compact global-memory table, pack bindings and buffer lifetime. The lifetime
+test needs a host C compiler with AddressSanitizer and UndefinedBehaviorSanitizer.
+When `external/bin/o2n-uam` exists, compiler integration tests check that raw
+global operations survive optimization and retain both address words.
+
+For ARMv8.0 execution and atomic contention tests, install an AArch64 Linux
+cross compiler and qemu-user, then run:
+
+```bash
+aarch64-linux-gnu-gcc -O2 -march=armv8-a -static -pthread -I include \
+  tests/rewrite_casp_aarch64.c src/runtime/rewrite.c src/common/util.c -o /tmp/o2n-casp
+qemu-aarch64 -cpu cortex-a57 /tmp/o2n-casp
+```
+
+PACGA is rewritten in place to `MOVZ Xd, #0` (upstream v0.1.6): the SDK only
+compares a code with one made again from the same registers, and every code
+zero keeps each such pair equal.

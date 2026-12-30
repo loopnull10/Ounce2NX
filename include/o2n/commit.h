@@ -47,6 +47,10 @@
    waits for it: the faults of other threads, the supervisor's safe reads
    among them, get their turn in between. */
 #define O2N_COMMIT_OOM_VISIT 20u
+/* o2n_pack_fault and o2n_pack_own_fault, in the exception entry: this chunk
+   needs a wait (no memory, or its packed bytes are on the SD card); the entry
+   sends the thread to do it outside the exception (oom_aside). */
+#define O2N_COMMIT_ASIDE 0xfffeu
 
 /* A faulting pc and the lr at the fault: a fault in a shared routine (a
    memcpy) says little by its pc alone. The exception entry counts each pair;
@@ -115,6 +119,18 @@ typedef struct {
     uint32_t oom_run;    /* 0x880 */
     uint32_t oom_empty0; /* 0x884 */
     uint64_t oom_left;   /* 0x888 visits left after O2N_COMMIT_OOM_VISIT waits */
+    /* Not 0 (memory_oom_wait or memory_pack_card): a fault that finds no
+       memory waits outside the exception (commit_asm.s, at 80), not in it.
+       The kernel lets one thread at a time into a user exception: up to
+       EVT167 the waiting thread kept every other fault out for up to 2 s,
+       the supervisor's too, and every run that ended out of memory since
+       EVT158 ended with the supervisor held up there (its status lines read
+       the game's memory), while the thread waited for its reclaim pass.
+       0 again once a wait was in vain: the next fault takes the old path, to
+       the crash report. Set again when maps find memory (o2n_oom_over).
+       0 (neither key): the entry's own waits, in visits (oom_run above). */
+    uint32_t oom_aside; /* 0x890 */
+    uint32_t oom_pad;   /* 0x894 */
     /* C only. */
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
        so that later ones find room; o2n_commit_top_pcs counts them too. */
@@ -129,6 +145,16 @@ typedef struct {
        of its pages (NULL: only whole chunks are reclaimed). */
     uint64_t *holes;
     uint64_t reclaimed; /* pages given back by o2n_commit_reclaim */
+    /* memory_oom_wait in tries of O2N_COMMIT_OOM_WAIT_NS, for the waits outside
+       the exception entry (o2n_oom_tries, pack.c); 0: O2N_COMMIT_OOM_TRIES. */
+    uint32_t oom_tries;
+    uint64_t sup_tls; /* the supervisor, which must not wait for itself that long */
+    /* Packed chunks (o2n/pack.h): one bit per chunk, or NULL; restore maps
+       a packed chunk with its data again, discard drops its data (a zero
+       fill covers it whole). */
+    uint64_t **packed;
+    uint32_t (*restore)(uint64_t chunk);
+    void (*discard)(uint64_t chunk);
     /* RAM compression: zin brings back the compressed chunk at addr (or
        waits while it is busy) before o2n_commit_range hands it to the
        kernel; zdrop forgets the copy of a chunk given back (drop), and is
@@ -181,8 +207,14 @@ _Static_assert(offsetof(O2nCommit, oom_live) == 0x87c, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_run) == 0x880, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_empty0) == 0x884, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_left) == 0x888, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, oom_aside) == 0x890, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
+
+/* How often this thread tries a map again that found no memory (pack.c). */
+uint32_t o2n_oom_tries(void);
+/* The supervisor: no map has failed for a while (pack.c). */
+void o2n_oom_over(void);
 
 /* Words of bitmap needed for cap bytes at 1 << shift per chunk. */
 size_t o2n_commit_bitmap_words(uint64_t cap, uint32_t shift);
@@ -296,8 +328,17 @@ typedef int (*O2nAllZeroFn)(const void *p, size_t n);
 /* The runtime's reader (commit_asm.s): a fault in it returns -1 instead of
    reaching the crash path. Only where the lazy memory entry is linked in. */
 int o2n_safe_all_zero(const void *p, size_t n);
-/* Copies n bytes (a multiple of 16) from src: 0, or -1 if a read faulted. */
+/* Copies n bytes (a multiple of 16) from src: 0, or -1 if a read faulted
+   (commit_asm.s). Only where the lazy memory entry is linked in. */
 int o2n_safe_copy(void *dst, const void *src, size_t n);
+
+/* Who serves a data abort taken inside an SDK critical section (the TLS
+   disable count set, o2n/pinfault.h), read by the exception entry: 1 when
+   upstream's helper threads run (o2n_pin_start succeeded; boot.c starts them
+   only when no switch of ours is on), else 0: the entry lets the thread go
+   and serves it outside the exception, at o2n_unpin_tramp (no new thread).
+   commit_asm.s. */
+extern uint8_t g_o2n_pin_helpers;
 
 /* All-zero pages (of page bytes, a power of two dividing the chunk) in the
    chunk at addr, read through all_zero; -1 if that chunk is not mapped (it
@@ -339,6 +380,16 @@ typedef bool (*O2nCommitWantFn)(void *ctx, uint64_t idx);
 void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap,
                            O2nCommitWantFn want, void *ctx, O2nCommitDrops *out);
 
+/* Gives back a 4 KiB-aligned sub-range [addr, addr + size) wholly inside one
+   mapped lazy chunk whose content is no longer needed: marks the chunk as
+   having holes before and after unmap, so o2n_commit_range and faults map
+   missing pages back on demand. Delegates to o2n_commit_drop when size equals
+   the chunk size. Returns 0 on success (also when the chunk is not mapped),
+   or a non-zero error code if invalid, holes are off, compressed, or unmap
+   failed. */
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size,
+                               O2nCommitMapFn unmap);
+
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u
 
@@ -348,6 +399,9 @@ void o2n_commit_set_holes(O2nCommit *c, uint64_t *holes);
 
 /* True if the chunk at addr is marked as having pages a reclaim unmapped. */
 bool o2n_commit_has_holes(const O2nCommit *c, uint64_t addr);
+/* Packed chunks (o2n/pack.h): the bitmap pointer's address and the hooks. */
+void o2n_commit_set_pack(O2nCommit *c, uint64_t **packed, uint32_t (*restore)(uint64_t chunk),
+                         void (*discard)(uint64_t chunk));
 
 /* Runs of at least min_pages all-zero pages in the mapped chunk at addr (any
    address in it), in order: cb(ctx, run address, run bytes). A page that

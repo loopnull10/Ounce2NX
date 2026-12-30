@@ -46,6 +46,17 @@ bool o2n_reclaim_oom_ready(void);
    never on a game thread. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
+/* memory_backoff_ms (o2n/config.h): 0 for none. Boot, before the game. */
+void o2n_reclaim_set_backoff(uint32_t ms);
+/* memory_pack_steady (o2n/config.h): 0 for none. Boot, before the game. */
+void o2n_reclaim_set_steady(uint32_t mib);
+/* memory_pack_burst (o2n/config.h): 0 off, 1 on, 2 urgent. Boot, before the
+   game. */
+void o2n_reclaim_set_burst(uint32_t mode);
+
+/* memory_pack_card_below (o2n/cardwhen.h), boot. */
+void o2n_reclaim_set_card_below(uint32_t mib);
+
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */
@@ -85,4 +96,36 @@ const O2nReclaimOps *o2n_reclaim_ops(void);
 /* Taken around anything that pauses the game's threads (the reclaim and
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
+/* The same without waiting: false if it is taken. */
+bool o2n_pause_trylock(void);
 void o2n_pause_unlock(void);
+/* Pauses a game thread (handle, and its place from o2n_gate_threads_at), under
+   the pause lock. The kernel pauses a thread that is pinned in one of the
+   SDK's preemption-free sections only once the section ends, and makes the
+   caller wait for that: for good, if the section waits for the caller in
+   turn (a thread that faulted in one waits for the exception slot, which a
+   paused thread or the caller itself may hold; another spins for the first
+   one's lock). So the section's end is waited for here first, wait_ns at most.
+   A thread found with the count set at every try for two seconds, and never
+   pinned, does not run: it waits in the kernel with the count left set. It is
+   paused the plain way then, which does not wait for a thread that is not
+   pinned; without that, one such thread would refuse every reclaim pass for
+   the rest of the run. 0; O2N_PAUSE_SECTION if the section did not end, with
+   nothing asked; or the kernel's result. */
+#define O2N_PAUSE_SECTION 0xfffffffeu
+uint32_t o2n_pause_thread(uint32_t handle, uint8_t at, uint64_t wait_ns);
+/* Whether the pause lock is taken (the supervisor watchdog's report). */
+bool o2n_pause_lock_taken(void);
+/* Around a read of the game's memory that may fault (o2n_safe_copy,
+   o2n_safe_all_zero), from a runtime thread a reclaim pass or a packing stage
+   has below the game's threads: the thread at the supervisor's own priority
+   for the read, then as before (the value read_up returns goes to read_down;
+   -1, nothing changed, at any other priority). A fault waits in the kernel
+   for the user exception slot (KProcess::EnterUserException) and the thread
+   that holds it inherits the waiter's priority, no more. Run 233 (MKW): the
+   supervisor's pack read at 0x3B faulted while a game thread at 45, held to
+   core 2, was in the exception entry; a thread at 44 spinning on core 2 left
+   it no CPU, so the supervisor stood still until the run ended. At 24 the
+   holder runs at 24 and leaves the entry within microseconds. */
+int o2n_reclaim_read_up(void);
+void o2n_reclaim_read_down(int was);

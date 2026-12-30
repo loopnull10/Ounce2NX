@@ -55,19 +55,39 @@ struct Model
         c.frame_generation = o2n_config_framegen(&c, network != O2N_FG_PACK_MISSING);
     }
 
-    // Writes cfg to settings.ini when it differs from what is there. When
-    // that fails, cfg is again what the game will read.
+    // The settings the per-mode rows show and change: with settings per
+    // mode the profile editMode's (view), else the ones every mode shares.
+    O2nConfig* pm()
+    {
+        return perMode ? &view : &cfg;
+    }
+
+    // view is editMode's settings as cfg has them.
+    void syncView()
+    {
+        if (perMode) {
+            o2n_mode_view(loaded, &cfg, editMode, &view);
+        }
+    }
+
+    // Writes cfg to settings.ini when it differs from what is there; with
+    // settings per mode, view is first stored as its profile's section
+    // (stored: false when the section had no room for its option choices).
+    // When writing fails, cfg is again what the game will read.
     bool save()
     {
-        if (std::memcmp(&cfg, &saved, sizeof(cfg)) == 0) {
-            return true;
+        stored = !perMode || o2n_mode_view_store(loaded, &cfg, editMode, &view);
+        bool ok = true;
+        if (std::memcmp(&cfg, &saved, sizeof(cfg)) != 0) {
+            ok = o2n_config_save_changed(&cfg, &def, path.c_str());
+            if (ok) {
+                std::memcpy(&saved, &cfg, sizeof(cfg));
+            } else {
+                std::memcpy(&cfg, &saved, sizeof(cfg));
+            }
         }
-        if (!o2n_config_save_changed(&cfg, &def, path.c_str())) {
-            std::memcpy(&cfg, &saved, sizeof(cfg));
-            return false;
-        }
-        std::memcpy(&saved, &cfg, sizeof(cfg));
-        return true;
+        syncView();
+        return ok;
     }
 
     int index;
@@ -78,6 +98,15 @@ struct Model
     const O2nGameInfo* loaded; // gi, or nullptr without a game.ini
     O2nConfig cfg, def;        // its settings, and its defaults
     O2nConfig saved;           // cfg as settings.ini has it
+    // Settings per mode (the profile sections in settings.ini, sys-clk's
+    // handheld, handheld_charging, handheld_charging_usb,
+    // handheld_charging_official and docked): with them on, the per-mode rows
+    // show and change view, the settings of the profile editMode
+    // (o2n_mode_view), which save() stores as that profile's section.
+    bool perMode = false;
+    uint32_t editMode = O2N_MODE_HANDHELD;
+    O2nConfig view;
+    bool stored = true; // the last save had room for view's section
     O2nFgPack network = O2N_FG_PACK_MISSING; // frame generation's, for its rows
     O2nOptionRow rows[O2N_OPTION_MAX];
     uint32_t nrows = 0;
@@ -141,6 +170,8 @@ Model::Model(int at) : index(at)
         nrows = o2n_option_rows(gi, rows, O2N_OPTION_MAX);
     }
     std::memcpy(&saved, &cfg, sizeof(cfg));
+    perMode = o2n_per_mode_on(&cfg);
+    syncView();
     char err[256];
     int rc = packed ? o2n_content_read_packed(root().c_str(), folder.c_str(), &onCard, err,
                                               sizeof(err))
@@ -160,6 +191,9 @@ struct Setting
     std::function<void(int)> set;
     std::function<std::string()> help = {};
     std::function<bool()> inactive = {}; // the choice has no effect now
+    // A per-mode row (it shows and changes Model::pm()): whether its choice
+    // in the profile on show waits for the next start.
+    std::function<bool()> waits = {};
 };
 
 class SettingsPage : public Pane
@@ -185,13 +219,15 @@ class SettingsPage : public Pane
   protected:
     std::shared_ptr<Model> m;
 
-    // A press opens the list of choices.
-    void addChoice(const std::string& title, Setting setting)
+    // A press opens the list of choices. waits: for a per-mode row
+    // (Setting::waits).
+    void addChoice(const std::string& title, Setting setting, std::function<bool()> waits = {})
     {
+        setting.waits = std::move(waits);
         Setting& s = keep(title, std::move(setting));
         lines.back().first->onPress([this, title, &s] {
             openList(
-                title, s.choices(), s.get(m->cfg),
+                title, s.choices(), s.get(shown(s)),
                 [this, &s](int i) {
                     s.set(i);
                     save();
@@ -201,12 +237,13 @@ class SettingsPage : public Pane
     }
 
     // On or off: a press turns it.
-    void addToggle(const std::string& title, Setting setting)
+    void addToggle(const std::string& title, Setting setting, std::function<bool()> waits = {})
     {
         setting.choices = [] { return Choices{"Off", "On"}; };
+        setting.waits = std::move(waits);
         Setting& s = keep(title, std::move(setting));
         lines.back().first->onPress([this, &s] {
-            s.set(s.get(m->cfg) ? 0 : 1);
+            s.set(s.get(shown(s)) ? 0 : 1);
             save();
             report();
         });
@@ -224,11 +261,41 @@ class SettingsPage : public Pane
     {
         for (auto& [row, s] : lines) {
             Choices v = s.choices();
-            int now = s.get(m->cfg);
+            int now = s.get(shown(s));
             row->setValue(now >= 0 && now < (int)v.size() ? v[now] : "", now != s.get(m->def));
-            row->setHelp(s.help ? s.help() : "");
+            std::string help = s.help ? s.help() : "";
+            if (m->perMode && s.waits && s.waits()) {
+                // With "applies at the next start" when its choice in this
+                // mode waits for that.
+                std::string w = o2n_mode_waits_note(m->editMode);
+                help = help.empty() ? w : help + ". " + w;
+            }
+            row->setHelp(help);
             row->setInactive(s.inactive && s.inactive());
         }
+        refreshed();
+    }
+
+    // The page's rows that are no Setting show what they stand for.
+    virtual void refreshed()
+    {
+    }
+
+    // The per-mode rows of the Graphics page: whether the setting key
+    // (O2N_MODE_SET_*) waits for the next start in the profile on show.
+    std::function<bool()> modeKey(uint32_t key)
+    {
+        return [this, key] { return o2n_mode_row_waits(m->loaded, &m->cfg, m->editMode, key); };
+    }
+
+    void save()
+    {
+        if (!m->save()) {
+            trouble("Couldn't save the settings", "Check the free space on the SD card.");
+        } else if (!m->stored) {
+            trouble("Too many options are set", "Reset all settings, then try again.");
+        }
+        refresh();
     }
 
     // What went wrong, told once no list is open any more: it would close
@@ -259,12 +326,10 @@ class SettingsPage : public Pane
         return lines.back().second;
     }
 
-    void save()
+    // The settings a row shows: a per-mode row those of the profile on show.
+    const O2nConfig& shown(const Setting& s) const
     {
-        if (!m->save()) {
-            trouble("Couldn't save the settings", "Check the free space on the SD card.");
-        }
-        refresh();
+        return s.waits ? *m->pm() : m->cfg;
     }
 };
 
@@ -284,17 +349,19 @@ class GraphicsPage : public SettingsPage
     explicit GraphicsPage(std::shared_ptr<Model> model) : SettingsPage(model)
     {
         const O2nGameInfo* gi = m->gi;
+        addPerMode();
         bool sized = m->loaded && o2n_graphics_rows(gi);
         if (sized) {
             addChoice("Render resolution",
                       {[this] { return sizes(0); },
                        [gi](const O2nConfig& c) { return (int)o2n_render_choice(gi, &c); },
-                       [this, gi](int i) { o2n_render_set(gi, &m->cfg, (uint32_t)i); },
+                       [this, gi](int i) { o2n_render_set(gi, m->pm(), (uint32_t)i); },
                        [this, gi] {
                            return words([&](char* t, size_t n) {
-                               o2n_render_note(gi, &m->cfg, t, n);
+                               o2n_render_note(gi, m->pm(), t, n);
                            });
-                       }});
+                       }},
+                      modeKey(O2N_MODE_SET_RENDER));
             addChoice("Upscaling",
                       {[gi] {
                            Choices v;
@@ -306,13 +373,14 @@ class GraphicsPage : public SettingsPage
                            return v;
                        },
                        [gi](const O2nConfig& c) { return (int)o2n_upscale_choice(gi, &c); },
-                       [this, gi](int i) { o2n_upscale_set(gi, &m->cfg, (uint32_t)i); },
+                       [this, gi](int i) { o2n_upscale_set(gi, m->pm(), (uint32_t)i); },
                        [this, gi] {
                            return words([&](char* t, size_t n) {
-                               o2n_upscale_note(gi, &m->cfg, t, n);
+                               o2n_upscale_note(gi, m->pm(), t, n);
                            });
                        },
-                       [this, gi] { return o2n_upscale_inactive(gi, &m->cfg); }});
+                       [this, gi] { return o2n_upscale_inactive(gi, m->pm()); }},
+                      modeKey(O2N_MODE_SET_UPSCALING));
         }
         addChoice("FPS limit",
                   {[this] {
@@ -327,8 +395,9 @@ class GraphicsPage : public SettingsPage
                        return (int)o2n_fps_choice_index(m->loaded, c.fps_limit);
                    },
                    [this](int i) {
-                       m->cfg.fps_limit = o2n_fps_choice_value(m->loaded, (uint32_t)i);
-                   }});
+                       m->pm()->fps_limit = o2n_fps_choice_value(m->loaded, (uint32_t)i);
+                   }},
+                  modeKey(O2N_MODE_SET_FPS));
         if (m->loaded && o2n_framegen_row(gi)) {
             addChoice("Frame generation",
                       {[] { return FRAME_GEN; },
@@ -362,25 +431,27 @@ class GraphicsPage : public SettingsPage
                       {{},
                        [](const O2nConfig& c) { return (int)c.dynamic; },
                        [this](int on) {
-                           m->cfg.dynamic = on != 0;
-                           m->cfg.dynamic_set = true;
+                           m->pm()->dynamic = on != 0;
+                           m->pm()->dynamic_set = true;
                        },
                        [this, gi] {
                            return words([&](char* t, size_t n) {
-                               o2n_dynamic_note(gi, &m->cfg, t, n);
+                               o2n_dynamic_note(gi, m->pm(), t, n);
                            });
                        },
-                       [this, gi] { return o2n_dynamic_inactive(gi, &m->cfg); }});
+                       [this, gi] { return o2n_dynamic_inactive(gi, m->pm()); }},
+                      modeKey(O2N_MODE_SET_DYNAMIC));
             addChoice("Lowest resolution",
                       {[this] { return sizes(1); },
                        [gi](const O2nConfig& c) { return (int)o2n_floor_choice(gi, &c); },
-                       [this, gi](int i) { o2n_floor_set(gi, &m->cfg, (uint32_t)i); },
+                       [this, gi](int i) { o2n_floor_set(gi, m->pm(), (uint32_t)i); },
                        [this, gi] {
                            return words([&](char* t, size_t n) {
-                               o2n_floor_note(gi, &m->cfg, t, n);
+                               o2n_floor_note(gi, m->pm(), t, n);
                            });
                        },
-                       [this, gi] { return o2n_floor_inactive(gi, &m->cfg); }});
+                       [this, gi] { return o2n_floor_inactive(gi, m->pm()); }},
+                      modeKey(O2N_MODE_SET_FLOOR));
         }
         addChoice("Texture size",
                   {[] {
@@ -393,14 +464,85 @@ class GraphicsPage : public SettingsPage
                        return v;
                    },
                    [](const O2nConfig& c) { return (int)o2n_texture_choice(&c); },
-                   [this](int i) { o2n_texture_set(&m->cfg, (uint32_t)i); },
+                   [this](int i) { o2n_texture_set(m->pm(), (uint32_t)i); },
                    [this] {
-                       return words([&](char* t, size_t n) { o2n_texture_note(&m->cfg, t, n); });
-                   }});
+                       return words([&](char* t, size_t n) { o2n_texture_note(m->pm(), t, n); });
+                   }},
+                  modeKey(O2N_MODE_SET_TEXTURE));
         refresh();
     }
 
+  protected:
+    void refreshed() override
+    {
+        perModeRow->setValue(m->perMode ? "On" : "Off", m->perMode);
+        perModeRow->setHelp(m->perMode ? "Handheld, charging and docked each keep their own "
+                                         "graphics and game options, as sys-clk's profiles"
+                                       : "One set of settings for handheld, charging and docked");
+        // What the profile falls back to: a charger profile to Handheld
+        // (charging), that one to Handheld, those and Docked to the shared
+        // settings.
+        std::string follows;
+        if (m->perMode) {
+            follows = words(
+                [&](char* t, size_t n) { o2n_mode_fallback_note(&m->cfg, m->editMode, t, n); });
+        }
+        modeRow->setValue(m->perMode ? o2n_mode_label(m->editMode) : "");
+        modeRow->setHelp(follows);
+        modeRow->setLocked(m->perMode ? "" : "Settings per mode is off");
+    }
+
   private:
+    Row *perModeRow = nullptr, *modeRow = nullptr;
+
+    // Settings per mode: the toggle, and which profile's settings the
+    // per-mode rows (here and the options under Game) show and change while
+    // it is on. Turning it on saves nothing until a row changes; turning it
+    // off drops every section.
+    void addPerMode()
+    {
+        perModeRow = new Row("Settings per mode", Row::Kind::Setting);
+        perModeRow->onPress([this] {
+            if (!m->perMode) {
+                m->perMode = true;
+                m->editMode = O2N_MODE_HANDHELD;
+                m->syncView();
+            } else if (!o2n_per_mode_on(&m->cfg)) {
+                m->perMode = false;
+            } else {
+                confirm(
+                    "Drop the settings per mode?",
+                    "Every mode then uses the same settings again.", "Drop",
+                    [this] {
+                        o2n_per_mode_clear(&m->cfg);
+                        m->perMode = false;
+                        save();
+                        report();
+                    },
+                    true);
+            }
+            refresh();
+        });
+        add(perModeRow);
+        modeRow = new Row("Settings for", Row::Kind::Setting);
+        modeRow->onPress([this] {
+            if (!m->perMode) {
+                return; // locked (refreshed); a touch may still get here
+            }
+            Choices labels;
+            for (uint32_t i = 0; i < o2n_mode_choice_count(); i++) {
+                labels.push_back(o2n_mode_label(o2n_mode_choice(i)));
+            }
+            openList("Settings for", labels, (int)o2n_mode_choice_index(m->editMode),
+                     [this](int i) {
+                         m->editMode = o2n_mode_choice((uint32_t)i);
+                         m->syncView();
+                         refresh();
+                     });
+        });
+        add(modeRow);
+    }
+
     Choices sizes(uint32_t first) const
     {
         Choices v;
@@ -420,7 +562,8 @@ class OptionsPage : public SettingsPage
   public:
     explicit OptionsPage(std::shared_ptr<Model> model) : SettingsPage(model)
     {
-        // The language the game is told; the first choice is the console's.
+        // The language the game is told (not per mode); the first choice is
+        // the console's.
         o2n_ui_console_language(console);
         addChoice("Language",
                   {[this] {
@@ -461,27 +604,30 @@ class OptionsPage : public SettingsPage
                          Choices v;
                          for (uint32_t c = 0; c < o2n_option_row_choices(row); c++) {
                              v.push_back(words([&](char* t, size_t n) {
-                                 o2n_option_row_value(gi, &m->cfg, row, (int)c, t, n);
+                                 o2n_option_row_value(gi, m->pm(), row, (int)c, t, n);
                              }));
                          }
                          return v;
                      },
                      [gi, row](const O2nConfig& c) { return o2n_option_row_choice(gi, &c, row); },
                      [this, gi, row](int i) {
-                         if (!o2n_option_row_set(gi, &m->cfg, row, i)) {
+                         if (!o2n_option_row_set(gi, m->pm(), row, i)) {
                              trouble("Too many options are set",
                                      "Reset all settings, then try again.");
                          }
                      },
                      [this, gi, row] {
                          return words([&](char* t, size_t n) {
-                             o2n_option_row_note(gi, &m->cfg, row, t, n);
+                             o2n_option_row_note(gi, m->pm(), row, t, n);
                          });
                      }};
+        // Per mode, as the Graphics page's rows (its Settings for row says
+        // whose).
+        auto waits = [gi, row] { return o2n_mode_option_row_waits(gi, row); };
         if (row->group) {
-            addChoice(title, std::move(s));
+            addChoice(title, std::move(s), waits);
         } else {
-            addToggle(title, std::move(s));
+            addToggle(title, std::move(s), waits);
         }
     }
 
@@ -771,6 +917,7 @@ class AdvancedPage : public SettingsPage
         }
         m->framegenDefault(m->cfg);
         std::memcpy(&m->saved, &m->cfg, sizeof(m->cfg));
+        m->perMode = false;
         refresh();
         toast("Settings reset");
     }

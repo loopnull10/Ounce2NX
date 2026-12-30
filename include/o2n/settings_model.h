@@ -153,8 +153,10 @@ bool o2n_fg_target_inactive(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPa
 
 /* Drops choices for options the game no longer declares, with a chosen
    group member those for the rest of its group (o2n_option_choice_gone),
-   and for the upscale group (the upscaling setting decides it). Only call
-   it with a game.ini that loaded, so a missing file loses nothing. */
+   and for the upscale group (the upscaling setting decides it), in the base
+   settings and in each per-mode section (a section's choices by
+   themselves: they stand for their whole group in its mode). Only call it
+   with a game.ini that loaded, so a missing file loses nothing. */
 void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi);
 
 /* fps_limit choices: 0 = off, then O2N_FPS_LIMIT_MIN .. O2N_FPS_LIMIT_MAX.
@@ -177,12 +179,64 @@ uint32_t o2n_retry_choice_value(uint32_t index);
 uint32_t o2n_retry_choice_index(uint32_t retry_stop);
 
 /*
+ * Settings per mode (settings.ini profile sections, o2n/config.h O2N_MODE_*:
+ * sys-clk's handheld, handheld_charging, handheld_charging_usb,
+ * handheld_charging_official and docked). With them on, the per-mode rows
+ * (FPS limit, Render resolution, Upscaling, Dynamic resolution, Lowest
+ * resolution, Texture size and the option rows) show and change one
+ * profile's settings: a view (o2n_mode_view) the row functions above read
+ * and change as they do the base settings, stored back as that profile's
+ * section (o2n_mode_view_store: only what differs from what it falls back
+ * to; the base settings stay the defaults of every profile).
+ */
+/* Whether cfg has settings per mode: any section sets anything. */
+bool o2n_per_mode_on(const O2nConfig *cfg);
+/* Settings per mode off: every section goes; the base settings hold in
+   every profile. */
+void o2n_per_mode_clear(O2nConfig *cfg);
+/* view = mode's settings: cfg with its fallback chain's sections, gi's
+   defaults under what none sets (gi may be NULL). */
+void o2n_mode_view(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, O2nConfig *view);
+/* Stores view as mode's section (o2n_config_mode_store). False when the
+   section has no room for its option choices. */
+bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
+                         const O2nConfig *view);
+/* Whether mode's setting key (O2N_MODE_SET_*) as cfg has it waits for the
+   next start rather than switching when the console changes profile: for
+   each profile the console can be in that takes mode's section, reached
+   from each other one (o2n_mode_live_plan). Texture size always; FPS limit
+   in a game that builds it in at boot; the sizes and the upscaler when
+   their values cannot switch live. gi NULL: only Texture size. */
+bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key);
+/* Whether an option row's choice waits for the next start (the options of
+   its group change the game's code or shaders as loaded: o2n_option_live). */
+bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row);
+/* The note for a row that waits: "Applies at the next start in handheld
+   mode", "... while charging", "... on a USB charger", "... on the official
+   charger", "... in docked mode". */
+const char *o2n_mode_waits_note(uint32_t mode);
+/* The "Settings for" row: its choices in order (Handheld, Handheld
+   (charging), Handheld (USB charger), Handheld (official charger), Docked)
+   as profiles, and back. */
+uint32_t o2n_mode_choice_count(void);
+uint32_t o2n_mode_choice(uint32_t index);
+uint32_t o2n_mode_choice_index(uint32_t mode);
+/* A profile's label: the choices' text above. */
+const char *o2n_mode_label(uint32_t mode);
+/* What a profile falls back to, for the "Settings for" row's note: "No
+   settings of its own: uses Handheld (charging)" (the nearest profile in
+   its chain with settings, or "the shared settings"), or "Rows it does not
+   change follow ..." when it has some. */
+void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size_t outsz);
+
+/*
  * The Language row: the languages a Switch 2 game knows, in the order of
  * nn::settings::Language (switchbrew, Settings services: Language and
  * LanguageCode; pl and th are Switch 2 only). A choice shows as
  * "<name> (<code>)", the enum's name with spaces, such as "American English
  * (en-US)". The first choice is the console's language ("Console: <name>
- * (<code>)"): O2nConfig language empty, the console's answer passes.
+ * (<code>)"): O2nConfig language empty, the console's answer passes. Not
+ * per mode.
  */
 typedef struct {
     const char *code; /* LanguageCode */

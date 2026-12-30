@@ -30,8 +30,11 @@
  * banks O2N_PACK_CBUF_GAME and up are the game's uniform buffer slots (bank
  * - O2N_PACK_CBUF_GAME), O2N_PACK_CBUF_OWN is the shader's own constants
  * (the c1 segment of its code: control +0x40..+0x44), bank 0 the driver's,
- * O2N_PACK_CBUF_PUSH the NVN2 push constants of the stage's group (the
- * translator maps every push block there, block b from byte b * 0x100).
+ * O2N_PACK_CBUF_PUSH (24) the NVN2 push constants of the stage's group (the
+ * translator maps every push block there, block b from byte b * 0x100: a
+ * compute shader's push words, its c0 from 0x10, at bank 24 from 0; the
+ * runtime binds the bytes the game pushed, with
+ * nvnCommandBufferPushComputeConstants among others).
  * Storage buffer slots in packs written before tools/host/o2n_shpack.py
  * mapped them are the translator's order; O2N_SBUF_NAME corrects them.
  * A storage pair whose slot has O2N_PACK_SBUF_FROM_UBO set reads the
@@ -95,6 +98,13 @@
 #define O2N_PACK_SBUF_POOL_LOG 0x81u
 #define O2N_PACK_SBUF_RAW 0x82u
 #define O2N_PACK_SBUF_RAW2 0x83u
+/* The same two slots (the translator's cb_slot 255 entries at cb_offset 0
+   and 1) under the names of the raw-address table of gmem.h (nvn_dk.c
+   gmem_table): its map and its write log. Which of the two ways binds them
+   is chosen per shader (nvn_dk.c load_shader: NvnShader raw_kind; a shader
+   with 0x82 or 0x83 is a window one), never both for one shader. */
+#define O2N_PACK_SBUF_GLOBAL_MAP O2N_PACK_SBUF_POOLS
+#define O2N_PACK_SBUF_GLOBAL_LOG O2N_PACK_SBUF_POOL_LOG
 #define O2N_PACK_CBUF_OWN 1u
 #define O2N_PACK_CBUF_C2 2u
 #define O2N_PACK_CBUF_GAME 3u
@@ -144,12 +154,27 @@ typedef struct {
    shader (tools/shaders/o2n_shbuild.py, the extraction's programs.tsv). 0
    in packs written before the field. */
 #define O2N_PACK_GS_PASSTHROUGH 0x01u
+/* O2nPackEntry.flags: an NVN2 mesh shader's compute form
+   (tools/shaders/o2n_mesh.py), with the words of a vertex it writes in
+   mesh_words. Its pass-through vertex shader is the entry of key ^
+   O2N_PACK_MESH_VS_XOR. */
+#define O2N_PACK_MESH 0x02u
+#define O2N_PACK_MESH_VS_XOR 0x6f326e6d65736876ull /* "o2nmeshv" */
+/* A mesh shader of 3 vertices a primitive may also have an indexed
+   pass-through vertex shader (o2n_meshbuild.py --indexed-vs), the entry of
+   key ^ O2N_PACK_MESH_VSI_XOR: vertex gl_VertexID's words, for a draw of the
+   index words as an index buffer (gpu_mesh_indexed). */
+#define O2N_PACK_MESH_VSI_XOR 0x6f326e6d65736869ull /* "o2nmeshi" */
+/* O2nPackEntry.flags: an NVN2 task shader's compute form (tools/shaders/o2n_mesh.py
+   wrap_task): run before its program's mesh shader, never bound as the game's
+   compute shader. */
+#define O2N_PACK_TASK 0x04u
 typedef struct {
     uint8_t dk_stage; /* DkStage */
     uint8_t ncbuf, ntex, nimg, nsbuf;
     uint8_t flags;  /* O2N_PACK_* entry flags */
     uint8_t nc2tex; /* bank 2 texture records; 0 in packs written before them */
-    uint8_t reserved;
+    uint8_t mesh_words; /* O2N_PACK_MESH: the words of a vertex; 0 otherwise */
     uint8_t bind[]; /* {binding, slot} pairs, then O2nPackC2Tex records */
 } O2nPackEntry;
 
@@ -231,6 +256,42 @@ static inline int o2n_placeholder_key(const uint8_t *code, uint32_t room, uint64
     }
     return -1;
 }
+/* Shader keys made ahead (tools/shaders/o2n_shprekey.py), next to the pack as
+   shaders.prekey, optional: the shaders of the game's BNSH files by where
+   their code lies in the memory pool the game makes over it. An
+   O2nPrekeyHeader, O2nPrekeyPool[pools], then O2nPrekeyEntry[entries], a
+   pool's entries together and sorted by offset. A pool of that size whose
+   O2N_PREKEY_PRINT bytes at offsets 0 and tail have the FNV-1a 64 print[0]
+   and print[1] holds these shaders: the runtime keeps their constants, notes
+   their keys and gives the code back when the pool is made (nvn_dk.c
+   prekey_pool), instead of one shader at a time as the game sets them. */
+#define O2N_PREKEY_NAME "shaders.prekey"
+#define O2N_PREKEY_MAGIC "O2NPREK1"
+#define O2N_PREKEY_POOLS_MAX 4096u
+#define O2N_PREKEY_MAX (1u << 20)
+#define O2N_PREKEY_PRINT 0x1000u
+typedef struct {
+    char magic[8];
+    uint32_t pools;
+    uint32_t entries;
+} O2nPrekeyHeader;
+typedef struct {
+    uint64_t size;     /* the pool's */
+    uint64_t tail;     /* pool offset of the page with the last code byte */
+    uint64_t print[2]; /* of the bytes at 0 and at tail */
+    uint32_t first, n; /* its entries */
+} O2nPrekeyPool;
+typedef struct {
+    uint64_t key;
+    uint64_t head; /* FNV-1a 64 of control 0..0x47 with 0x30..0x33 as zero (nvn.c shader_key) */
+    uint32_t off;  /* of the code area in the pool */
+    uint32_t ncode;
+    uint32_t c1a; /* where the shader's own constants start in the code area */
+    uint32_t reserved;
+} O2nPrekeyEntry;
+_Static_assert(sizeof(O2nPrekeyHeader) == 16, "shader key table header");
+_Static_assert(sizeof(O2nPrekeyPool) == 40, "shader key table pool");
+_Static_assert(sizeof(O2nPrekeyEntry) == 32, "shader key table entry");
 
 #define O2N_DKSH_MAGIC 0x48534B44u /* "DKSH" */
 typedef struct {

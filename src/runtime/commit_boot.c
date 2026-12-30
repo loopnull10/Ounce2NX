@@ -4,7 +4,6 @@
 #include <switch.h>
 
 #include <malloc.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +17,7 @@
 #include "o2n/pinfault.h"
 #include "o2n/loader.h"
 #include "o2n/log.h"
+#include "o2n/misalign.h"
 #include "o2n/pagewalk.h"
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
@@ -26,8 +26,6 @@
 #include "o2n/freekeep.h"
 #include "o2n/gfx.h"
 #include "o2n/gpumap.h"
-
-void o2n_commit_test_regs(uint64_t addr);
 
 #define HEAP_ALIGN (2ULL << 20)
 #define TIMING_FAULTS 32
@@ -101,62 +99,6 @@ static bool mapped_rw(const MemoryInfo *mi)
     return mi->type != MemType_Unmapped && (mi->perm & Perm_Rw) == Perm_Rw;
 }
 
-/* The dump o2n_commit_test_regs wrote at d. Returns a description of the
-   first mismatch, or NULL. */
-/* Appends one mismatch to buf; counts all of them. */
-static void bad_reg(char *buf, size_t bufsz, unsigned *count, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static void bad_reg(char *buf, size_t bufsz, unsigned *count, const char *fmt, ...)
-{
-    size_t len = strlen(buf);
-    if ((*count)++ < 8 && len + 2 < bufsz) {
-        if (len) {
-            buf[len++] = ';';
-            buf[len++] = ' ';
-            buf[len] = 0;
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf + len, bufsz - len, fmt, ap);
-        va_end(ap);
-    }
-}
-
-/* Every register the test loaded, against what came back. Returns NULL if
-   all match, else buf with the first 8 mismatches and the total. */
-static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t bufsz)
-{
-    unsigned count = 0;
-    buf[0] = 0;
-    if (o2n_rd64(d) != addr) {
-        bad_reg(buf, bufsz, &count, "x0 = 0x%lx", (unsigned long)o2n_rd64(d));
-    }
-    for (unsigned n = 1; n <= 30; n++) {
-        uint64_t v = o2n_rd64(d + 8 * n);
-        if (n != 18 && v != 0xa500u + n) {
-            bad_reg(buf, bufsz, &count, "x%u = 0x%lx", n, (unsigned long)v);
-        }
-    }
-    uint64_t nzcv = o2n_rd64(d + 0x100) & 0xF0000000u;
-    if (nzcv != 0x60000000u) {
-        bad_reg(buf, bufsz, &count, "NZCV = 0x%lx", (unsigned long)nzcv);
-    }
-    for (unsigned n = 0; n < 32; n++) {
-        uint64_t lo = o2n_rd64(d + 0x200 + 16 * n), hi = o2n_rd64(d + 0x208 + 16 * n);
-        if (lo != 0x5100u + n || hi != 0x5100u + n) {
-            bad_reg(buf, bufsz, &count, "q%u = 0x%lx:%lx", n, (unsigned long)hi,
-                    (unsigned long)lo);
-        }
-    }
-    if (!count) {
-        return NULL;
-    }
-    size_t len = strlen(buf);
-    snprintf(buf + len, bufsz - len, " (%u wrong; expected x_n = 0xa500+n, q_n = 0x5100+n)",
-             count);
-    return buf;
-}
-
 static bool query(uint64_t addr, MemoryInfo *mi)
 {
     u32 pi;
@@ -171,6 +113,12 @@ static bool query(uint64_t addr, MemoryInfo *mi)
    (0x400 bytes) fits the first chunk, which is at least 4 KiB. */
 /* Set by the self-test: a freshly mapped chunk read all zero (o2n/zerofill.h). */
 static bool g_fresh_zero;
+static bool g_pack_off;
+
+void o2n_commit_pack_off(void)
+{
+    g_pack_off = true;
+}
 /* Set by the self-test: o2n_safe_all_zero returns -1 for an unmapped page. */
 static bool g_safe_reads;
 
@@ -248,9 +196,9 @@ static bool self_test(O2nCommit *c)
     o2n_logfile_pump();
     o2n_summary_write("Stopped in the lazy memory self-test (a deliberate fault at boot did not "
                       "resume). See last.log.");
-    o2n_commit_test_regs(base);
     char why[200]; /* a log line holds O2N_LOG_LINE_MAX */
-    const char *bad = check_regs((const uint8_t *)(uintptr_t)base, base, why, sizeof(why));
+    bool pinned;
+    const char *bad = o2n_commit_check_fault(base, false, &pinned, why, sizeof(why));
     O2N_INFO("lazy memory self-test: fault resumed, %s (%lu fault, %lu repeat)",
              bad ? bad : "every register preserved", (unsigned long)c->faults,
              (unsigned long)c->repeats);
@@ -277,6 +225,11 @@ static bool self_test(O2nCommit *c)
     if (rc || c->pre != 2 || !mapped_rw(&mi)) {
         return false;
     }
+
+    /* Misaligned atomics (o2n/misalign.h), on the runtime's memory and on a
+       chunk of the test range not mapped yet. A wrong result is logged and
+       leaves lazy memory on: it is the misaligned path that is wrong. */
+    o2n_misalign_selftest(base + ((uint64_t)(TIMING_FAULTS + 3) << c->shift));
 
     /* Undo it all: the game starts with nothing mapped. */
     __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
@@ -514,6 +467,26 @@ static bool start(uint64_t heap_size, uint32_t chunk_shift, bool aliased)
                      (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
         }
     }
+    /* Packed memory's store, below the side range: the game's alias region
+       ends below it. None with the LZ4 packing off for the run (memory_pack =
+       off, or RAM compression, whose store takes the same range:
+       o2n_zram_start). */
+    if (g_pack_off) {
+        O2N_INFO("memory packing: off for this run (o2n_memory_packer: memory_pack = off, or "
+                 "RAM compression): cold memory is never LZ4-packed");
+    } else if (g_o2n_gate.lazy_side) {
+        uint64_t st = g_o2n_gate.lazy_side - O2N_PACK_STORE_SIZE;
+        if (st > alias && query(st, &mi) && mi.type == MemType_Unmapped &&
+            mi.addr + mi.size >= g_o2n_gate.lazy_side) {
+            virtmemLock();
+            VirtmemReservation *pv = virtmemAddReservation((void *)(uintptr_t)st,
+                                                           O2N_PACK_STORE_SIZE);
+            virtmemUnlock();
+            if (pv) {
+                g_o2n_gate.pack_store = st;
+            }
+        }
+    }
     /* Reclaims give back pages that read zero, so a page mapped again must
        read zero too. */
     if (g_fresh_zero && o2n_reclaim_init()) {
@@ -628,8 +601,9 @@ static const char *const k_mem_state[] = {
 #define MEM_STATES (sizeof(k_mem_state) / sizeof(k_mem_state[0]))
 
 /* The most blocks the list walks: the store of RAM compression alone has
-   thousands. A list that stops there says so. */
-#define OUTSIDE_BLOCKS 32768
+   thousands, and 8192 left out 1 GiB in EVT169's warp. A list that stops
+   there says so. */
+#define OUTSIDE_BLOCKS 65536
 
 /* The process's memory outside the lazy range, by state: logged when its total
    moved by 4 MiB or more since the last time (always when final). */
@@ -734,6 +708,7 @@ static void log_given(const char *what, const O2nFreeGive *g)
 void o2n_commit_log_status(bool final)
 {
     O2nCommit *c = &g_o2n_commit;
+    o2n_misalign_log_status();
     if (!g_o2n_gate.lazy) {
         return;
     }

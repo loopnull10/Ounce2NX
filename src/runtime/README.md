@@ -7,7 +7,7 @@ Starts the game and runs beside it until it stops.
 | Start and stop | `boot.c`, `loader.c`, `layout.c`, `selftest.c` |
 | Game code made to run on the Switch 1's CPU | `rewrite.c`, `hook.c` |
 | System calls and services | `gate.c`, `ipc.c`, `iface.c`, `s2only.c`, `ro.c` |
-| Memory | `commit_boot.c`, `heapalias.c`, `reclaim.c`, `zerofill.c`, `zram.c` |
+| Memory | `commit_boot.c`, `heapalias.c`, `packtest.c`, `reclaim.c`, `zerofill.c`, `zram.c` |
 | Game files from the SD card | `romfs_boot.c`, `romfs_io.c` |
 | Graphics (NVN on deko3d) | `nvn.c`, `nvn_dk.c`, `nvn_vpool.c`, `gfx.c`, `gfx_service.c` |
 | Upscaling and frame generation | `nvn_upscale.c`, `nvn_fg.c` |

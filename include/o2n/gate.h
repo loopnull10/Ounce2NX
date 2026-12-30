@@ -72,6 +72,7 @@ typedef struct {
     bool scale_ticks;
     int main_core; /* the core its main thread starts on (0..2) */
     int main_prio; /* its main thread's priority (NPDM) */
+    uint64_t core_mask; /* game_cores = 6: the CoreMask the game is told (0: the real one) */
     bool core3;    /* fourth_core on: the game's core 3 is the console's core 3 */
     bool service3; /* fourth_core on or service: the graphics service thread
                       prefers the console's core 3 (gfx_service.c) */
@@ -101,6 +102,7 @@ typedef struct {
        lazy_side). */
     uint64_t lazy_b;
     uint64_t lazy_side;   /* 0: no side range */
+    uint64_t pack_store;  /* below lazy_side: packed memory's store (o2n/pack.h); 0: none */
     /* RAM compression's store (o2n/zram.h), below the side range: the alias
        region the game sees ends there instead (0: no store). */
     uint64_t lazy_store;
@@ -108,6 +110,8 @@ typedef struct {
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
     uint64_t lazy_used22; /* UsedNonSystemMemorySize likewise */
+    uint64_t own_budget;  /* memory_game_budget_mib in bytes (o2n/membudget.h); 0: none */
+    uint64_t used_trim;   /* memory_used_trim_mib in bytes: off the used and total memory told */
     /* Memory the runtime holds for itself inside the process that the game
        must not count as its own (the video recording buffer): left out of
        UsedMemorySize and UsedNonSystemMemorySize. */
@@ -152,6 +156,13 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* The same with each thread's place in the list, for the two below. */
+uint32_t o2n_gate_threads_at(uint32_t *out, uint8_t *at, uint32_t max);
+#define O2N_GATE_NO_PLACE 0xffu /* a thread that is not the game's */
+/* The TLS address of the thread at that place, 0 while it is not known (it
+   has made no SVC yet, or it has exited). */
+uint64_t o2n_gate_thread_tls(uint8_t at);
+
 /* What boot raises the process's kernel limits to: threads (the game's and
    the runtime's together) and transfer memories. Not more threads than the
    list above holds: with a game thread it cannot hold, no memory reclaim
@@ -171,6 +182,13 @@ extern O2nGateLimits g_o2n_gate_limits;
    (the kernel's priority inheritance). -1: not known. The calling thread's;
    *tid, if given, gets its id. */
 int32_t o2n_gate_own_priority(uint64_t *tid);
+/* The thread at place at (0 to O2N_GATE_MAX_THREADS - 1) of the list; false:
+   none there. Any thread. */
+bool o2n_gate_thread_at(uint32_t at, uint32_t *handle, uint64_t *tid, int32_t *own_prio);
+/* Nonzero while it stands in one of the SDK's preemption-free sections: the
+   disable count at TLS + 0x100 (low half), and the flag at TLS + 0x102 the
+   kernel sets when it pins the thread (high half). */
+uint32_t o2n_gate_in_section(uint8_t at);
 /* The game core number a thread asked for when the gate folded it (3 and
    up), or -1: its console cores are the ones it asked for. */
 int32_t o2n_gate_vcore_of(uint64_t tid);
@@ -274,12 +292,17 @@ typedef struct {
     uint64_t oom_failed;   /* maps that still failed after those waits */
     uint32_t first_rc;     /* result of the first failed map */
     uint32_t pending;      /* a map failed and no map has succeeded since */
+    uint64_t told;         /* answers the budget lowered (o2n/membudget.h) */
+    uint64_t told_none;    /* those that said nothing is free */
 } O2nGatePhys;
 extern O2nGatePhys g_o2n_gate_phys;
 /* A status line about them (supervisor), when something changed since the
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);
 
+/* Boot, before the game's modules are loaded: notes the runtime's own used
+   memory, which lazy memory leaves out of what the game is told (gate.c). */
+void o2n_gate_note_own_use(void);
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,
                          uint64_t alias);
@@ -298,6 +321,16 @@ void o2n_gate_log_backtrace(int level, uint64_t fp);
 /* True if every page of [addr, addr + size) is mapped readable
    (svcQueryMemory). Safe on any thread. */
 bool o2n_gate_readable(uint64_t addr, uint64_t size);
+
+/* The calling game thread just read value from the GPU-written word p
+   (nvnEventGetValue; flush: its pages are cached). When the presenting
+   thread sleeps next, for up to O2N_EVENT_SLEEP_MAX_NS, the sleep ends once
+   the word changes: Zelda reads such a word after every present and sleeps
+   1 ms between the reads, so the next frame's work started up to 1.5 ms
+   after the GPU was done with this one. */
+#define O2N_EVENT_SLEEP_MAX_NS 2000000ull
+#define O2N_EVENT_SLEEP_STEP_NS 100000ull
+void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush);
 /* Mapped readable and writable over the whole range. */
 bool o2n_gate_writable(uint64_t addr, uint64_t size);
 

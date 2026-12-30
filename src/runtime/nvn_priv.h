@@ -17,7 +17,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/bcalias.h"
 #include "o2n/gfx.h"
+#include "o2n/gmem.h"
 #include "o2n/gsfold.h"
 #include "o2n/held.h"
 #include "o2n/nvn_abi.h"
@@ -29,7 +31,7 @@
 
 /* A game can keep more than 2048 pools alive at once. */
 #define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
-#define NVN_MAX_QUEUES 8
+#define NVN_MAX_QUEUES 8 /* Some NVN2 renderers create more than four queues. */
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
 #define NVN_TEX_BLOCK 1024
@@ -37,8 +39,12 @@
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
 
-/* RPC deadline for ordinary service-thread work; waits poll in slices. */
-#define NVN_RPC_MS 20000u
+/* RPC deadline for ordinary service-thread work; waits poll in slices.
+   Past it the graphics service is taken as stuck and every later call
+   fails. 20 s up to EVT145; EVT122 and EVT145 hit it while queue 1's GPU
+   still moved, through a frame of tens of seconds, and the game never
+   drew again. */
+#define NVN_RPC_MS 90000u
 #define NVN_WAIT_SLICE_NS 2000000ull
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */
@@ -98,6 +104,7 @@ enum {
     OP_MULTI_DRAW_COUNT, /* nvnCommandBufferMultiDraw{Arrays,Elements}IndirectCount */
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
+    OP_MESH_DRAW,   /* NVN2 nvnCommandBufferDrawMeshTasks{,Indirect}: RecMeshDraw */
     OP_DEFER,         /* NVN2 Bind*Deferred, Push*ConstantsDeferred: RecDefer */
     OP_PUSH_CONST,    /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPush */
     OP_COUNT
@@ -167,7 +174,9 @@ typedef struct {
 
 /* NVN2 push constants: a group of 8 blocks of 0x100 bytes for the graphics
    stages and one for compute, which their shaders read as constant bank 24
-   (nvn_pack.h O2N_PACK_CBUF_PUSH): block b from byte b * 0x100. */
+   (nvn_pack.h O2N_PACK_CBUF_PUSH): block b from byte b * 0x100. Ocarina of
+   Time's compute shaders read block 0 (the push constants) and block 1 (the
+   buffer entries and handles). */
 #define O2N_PUSH_BLOCK 0x100u
 #define O2N_PUSH_GROUP 0x800u
 typedef struct {
@@ -219,6 +228,7 @@ enum {
     ST_RESOLVE_DEPTH,
     ST_PROVOKING, /* mode: 0 first vertex, 1 last (NVN2) */
     ST_RENDER_COND, /* NVN mode (0 draw while equal, 1 while not), address low, high */
+    ST_COMPUTE_OVERLAP, /* mode (NVN2 nvnCommandBufferSetComputeOverlapMode) */
 };
 
 typedef struct {
@@ -261,6 +271,13 @@ typedef struct {
     uint64_t addr;
     uint32_t n, reserved;
 } RecPool;
+
+/* An NVN2 mesh draw: count workgroups from first, or (ind != 0) the GPU's
+   {count, first} record at ind (nvn_dk.c mesh_draw). */
+typedef struct {
+    uint32_t first, count;
+    uint64_t ind;
+} RecMeshDraw;
 
 typedef struct {
     uint32_t prim, first, count, base_instance, instances, reserved;
@@ -438,8 +455,29 @@ typedef struct NvnRange {
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    bool fine;  /* a texture's own block (range_get_tex): never a buffer's or a game address's */
+    /* gpu_pool_share_kib: 1 + the shared block (nvn_dk.c g_share) mb is, whose
+       GPU address is not gpu (0: mb is the range's own); share_uc: the range's
+       pages were made uncached for the CPU by the runtime, not by deko3d. */
+    uint32_t share;
+    bool share_uc;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
-    struct NvnRange *next;
+    /* A texture's own block (fine): the live textures whose image is in it
+       (NvnTexHost frange). At 0 it goes, some presents later (nvn_dk.c
+       fine_unref, fine_reap): each block is an nvmap handle and GPU
+       mappings, out of the GPU driver's memory for the process
+       (gfx_service.c). pinned: a buffer or game address was given in it, so
+       it stays with its pool; dying: queued to go (lookups pass over it
+       until a texture over it brings it back); ticket: its latest queue
+       entry's, so an older entry from before it came back passes over it;
+       stuck: it could not go (nvn_dk.c fine_free) and stays with its pool. */
+    uint32_t texrefs, ticket;
+    bool pinned, dying, stuck;
+    /* A window block's (not fine): texrefs counts the live textures whose
+       image is in it too, and pinned is set once a buffer or game address
+       was given in it; only the memory census reads them (nvn_dk.c
+       win_census). */
+    struct NvnRange *next, *prev;
 } NvnRange;
 
 typedef struct {
@@ -469,6 +507,11 @@ typedef struct {
     /* Pool offsets that span the levels textures left out (texture_size),
        given back with their data; 0, 0: none (service thread). */
     uint64_t cut_lo, cut_hi;
+    /* memory_pack_windows (o2n/winrel.h, nvn_dk.c win_reap): its chunks
+       released now (packing may take them; the supervisor reads it), and
+       whether any was since the pool was made (service thread). */
+    uint32_t nrel;
+    bool relhist;
     uint32_t vpend;     /* virtual pools: runs mapped only at first use (nvn_vpool.c) */
     bool noimage;       /* the whole-pool block has no deko3d image mappings */
     struct NvnXImg *ximg; /* then image mappings of the runtime's own (first texture) */
@@ -494,6 +537,12 @@ typedef struct {
     struct NvnVPool *vp;
     uint32_t alias;
     uint64_t alias_off;
+    /* Diagnostics, for this pool alone (the census below keeps one tally for
+       every pool from slot NVN_CENSUS_POOLS on): buffers and textures made in
+       it since it was initialized, and the highest end offset of each.
+       Buffers by game threads (atomic adds), textures by the service thread. */
+    uint64_t use_buf, use_buf_bytes, use_buf_freed_bytes, use_buf_high;
+    uint64_t use_tex, use_tex_bytes, use_tex_high;
 } NvnPoolHost;
 
 /* What the game puts in its pools (diagnostics: o2n_nvn_mem_status). Index:
@@ -655,7 +704,11 @@ typedef struct {
     uint32_t pool;
     uint32_t width, height;
     bool buffer;      /* NVN_TARGET_BUFFER: a deko3d buffer image (TIC 1D buffer) */
-    uint8_t raw;      /* a candidate for Switch 2 tiled CPU data (nvn.c raw_*) */
+    /* Switch 2 tiled CPU data (nvn.c raw_*): NVN_RAW_*, the candidate's place
+       in the list, and the last present at which raw_bound looked at it. */
+    uint8_t raw;
+    uint32_t raw_i;
+    uint32_t raw_seen;
     uint8_t tbuf_bpp; /* a texel buffer's bytes per texel (0: unknown) */
     /* ReadTexels on the CPU (nvn.c bl_cpu_read): 0 not checked yet, 1 read
        on the CPU with blocks of 1 << bl_tile_h GOBs, 2 GPU copies only;
@@ -675,6 +728,15 @@ typedef struct {
     /* Finalized by the game; img stays for commands it recorded before
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
+    /* The block its image is in (NvnRange texrefs: its own, or a window
+       block shared with the textures around it), and its pool's range
+       generation then (nvn_dk.c g_range_gen): a pool that went since has
+       freed it. NULL: none. wlead: the bytes of its levels left out
+       (texture_size) that a window block keeps mapped (nvn_dk.c
+       g_cut_held). */
+    struct NvnRange *frange;
+    uint32_t frange_gen;
+    uint32_t wlead;
     DkImage img;
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */
@@ -697,6 +759,9 @@ typedef struct {
     uint8_t wq;
     bool alone;
     uint32_t alone_gen;
+    /* Storage of its own (a native camera image, nvn_dk.c
+       blank_native_image), given back when the slot is freed. */
+    DkMemBlock owned_image;
 } NvnTexHost;
 #define NVN_WQ_SEVERAL 0xFFu
 
@@ -769,6 +834,13 @@ typedef struct {
     DkShader *alt; /* O2N_PACK_ALTS modules, NULL none (has_alt) */
     uint32_t dk_stage;
     uint32_t scratch; /* per_warp_scratch_sz of the module */
+    /* From the module's program header (deko3d's dksh.h), for the mesh cost
+       lines (nvn_dk.c ms_note): registers a thread, local memory bytes a
+       thread (register spills), and for compute shaders threads and shared
+       memory bytes a workgroup; the code's bytes. */
+    uint8_t gprs;
+    uint16_t local_mem, threads;
+    uint32_t shared_mem, code_size;
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex;
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];
@@ -788,12 +860,14 @@ typedef struct {
        listed, else 2 + its position in the list. */
     uint16_t bisect;
     /* gpu_skip (nvn_dk.c skip_shader): 0 not looked up yet, 1 not listed,
-       2 listed. */
+       2 listed; the answer holds while skip_gen is the list's generation
+       (the per-mode profiles change the list while the game runs). */
     uint8_t skip;
     /* frame_generation_ui (nvn_dk.c ui_after_dispatch, ui_after_draw): 0
        not looked up yet, 1 not listed, 2 a frame_generation_ui_shader, 3 a
        frame_generation_ui_draw. */
     uint8_t fg_ui;
+    uint16_t skip_gen;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;
@@ -806,6 +880,31 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    /* A mesh shader's compute form (O2N_PACK_MESH, tools/shaders/o2n_mesh.py):
+       never bound as the game's compute shader (nvn_dk.c mesh_draw runs it). */
+    uint8_t mesh;
+    /* A task shader's compute form (O2N_PACK_TASK): run by mesh_draw before
+       the mesh shader, never bound as the game's compute shader. */
+    uint8_t task;
+    /* A graphics shader whose hardware header says it stores to memory
+       (does-global-store: uam sets it for buffer and image stores and
+       atomics; nvn_dk.c sh_attrs). gpu_cond_wait stores. */
+    uint8_t stores;
+    /* gpu_light_cap (nvn_dk.c sh_light): a pixel shader with the light loop:
+       the uniform buffer slot its limit is in, + 1 (0: no such loop). */
+    uint8_t light;
+    /* gpu_mesh_indexed (nvn_dk.c mesh_vsi): a mesh shader's indexed
+       pass-through vertex shader (O2N_PACK_MESH_VSI_XOR), looked up at its
+       first draw with the setting on: 0 not yet, 1 found (vsi), 2 not in the
+       pack. */
+    uint8_t vsi_state;
+    /* gpu_mesh_batch (nvn_dk.c mb_tight): a task shader in the profile's
+       gpu_mesh_batch_tasks: 0 not looked up yet, 1 not listed, 2 listed. */
+    uint8_t mb_tight;
+    /* gpu_mesh_hidden (nvn_dk.c mh_draw): a mesh shader in the profile's
+       gpu_mesh_hidden_shaders: 0 not looked up yet, 1 not listed, 2 listed. */
+    uint8_t mh_listed;
+    void *vsi;
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
        stage's outputs (byte 0x35: the same bits, 3 point size) and clip
@@ -815,8 +914,34 @@ typedef struct {
     /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
        pack's shaders.gsfold), NULL none. */
     const O2nGsFold *fold;
+    /* Raw global memory (storage slots 0x80 and up, nvn_pack.h): the two
+       designs share slots 0x80 and 0x81. NVN_RAW_KIND_WINDOW: upstream's
+       window shaders (they bind O2N_PACK_SBUF_RAW or _RAW2: nvn_dk.c
+       raw_stage); NVN_RAW_KIND_GMEM: the fork's o2nGlobal* shaders (0x80 /
+       0x81 only: nvn_dk.c gmem_table); 0 neither. Set at load. */
+    uint8_t raw_kind;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
+
+#define NVN_RAW_KIND_WINDOW 1u
+#define NVN_RAW_KIND_GMEM 2u
+
+/* An NVN2 program with a mesh shader (nvn.c nvnProgramSetShaders, from its
+   control section and hardware header; tools/shaders/o2n_mesh.py reads the
+   same): mesh_i the mesh stage's index + 1 (0: none), task_i the task
+   stage's; its most vertices and primitives a workgroup, vertices a
+   primitive, and words a vertex (the header's enabled outputs); the task
+   shader's payload bytes and threads (control +0x5a, +0x58). From the mesh
+   shader's hardware header when its code was there (gpu_mesh_cull): the
+   components it outputs a vertex (sph_words, 0 unknown), the position's
+   first word (1 after a point size) and whether all four of the position's
+   components are among them (pos_all). */
+typedef struct {
+    uint8_t mesh_i, task_i, verts, words;
+    uint16_t max_v, max_p;
+    uint16_t t_payload, t_threads;
+    uint8_t sph_words, pos_word, pos_all, pad;
+} NvnMeshInfo;
 
 typedef struct {
     uint32_t used;
@@ -833,9 +958,17 @@ typedef struct {
        back) is used first. */
     uint64_t c1[NVN_STAGES];
     uint32_t c1n[NVN_STAGES];
+    /* Where each shader's control section and code were when the program was set (a
+       shader the pack lacks is written to logs/shader-dumps from them). */
+    const uint8_t *dctl[NVN_STAGES], *dcode[NVN_STAGES];
+    uint32_t dncode[NVN_STAGES];
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
+    NvnMeshInfo mi;
+    /* The mesh shader's pass-through vertex shader (nvn_dk.c prog_load), and
+       its pixel shader; NULL when it has none. */
+    NvnShader *mesh_vs, *mesh_ps;
 } NvnProgHost;
 
 #define NVN_DIRTY_GFX 1u
@@ -865,6 +998,7 @@ typedef struct {
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
+    uint32_t mprog;          /* the last program with a mesh shader bound (mesh draws) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
@@ -892,11 +1026,16 @@ typedef struct {
        program bound there or a program loaded or freed (every stage). The
        other stages keep what this queue's commands last bound for them. */
     uint8_t gdirty;
-    /* Per deko3d graphics stage: its shader reads raw global memory, whose
-       binding follows the raw tables (nvn_dk.c raw_stage), found with gready;
+    /* Per deko3d graphics stage: its shader reads raw global memory through
+       upstream's windows (NVN_RAW_KIND_WINDOW), whose binding follows the raw
+       tables (nvn_dk.c raw_stage), found with gready;
        raw_seen: the tables' build those stages were last bound with. */
     uint8_t graw;
     uint32_t raw_seen;
+    /* Per deko3d graphics stage: its shader reads the fork's raw-address
+       table (NVN_RAW_KIND_GMEM), found with gready: bound again at each draw
+       (nvn_dk.c gmem_table reuses the table while it stays right). */
+    uint8_t ggmem;
     /* Per deko3d graphics stage: its shader reads a storage buffer the game
        bound no address for (sbuf_missing bit 0: any of them). */
     uint8_t gsbuf_miss;
@@ -964,6 +1103,16 @@ typedef struct {
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
        vertex, 2 the last (nvn_dk.c rast_bind). */
     uint8_t provoking;
+    /* SetRenderEnableConditional is in force (nvn_dk.c rc_set): the GPU's
+       render enable gets rc_mode (3 equal, 4 different) and the counters at
+       rc_addr around each of the game's draws and clears; SetRenderEnable and
+       the submit's end end it. */
+    uint8_t render_cond;
+    uint32_t rc_mode;
+    uint64_t rc_addr;
+    /* gpu_cond_wait: the condition was set and nothing under it has run
+       yet (rc_begin waits for the work before it once). */
+    uint8_t rc_wait;
     /* unshown (in rare, above): the submit being replayed belongs to a frame
        the present gate does not show (NVN_SUBMIT_UNSHOWN): the work the
        shown frames repeat is left out (nvn_dk.c unshown_drops).
@@ -979,6 +1128,9 @@ typedef struct {
     /* The bound render targets and scissor 0, put back after a texture
        clear (nvn_dk.c clear_texture). */
     uint8_t have_rt, have_sc0;
+    /* gpu_skip_shadow: the bound targets are a shadow map (depth only,
+       square, 512 pixels or more on a side); draws into them are left out. */
+    uint8_t shadow_rt;
     RecRenderTargets last_rt;
     /* The gen of each of last_rt's textures when they were bound (0: the
        depth target, then the colour targets): the put-back after a texture
@@ -1048,6 +1200,27 @@ typedef struct {
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    /* The game's last nvnCommandBufferSetComputeOverlapMode value on this
+       queue (ST_COMPUTE_OVERLAP; 0 before any). Service thread. */
+    uint32_t cs_overlap;
+    /* Mesh draws (nvn_dk.c mesh_draw): the queue's ring of mesh outputs, made
+       at its first mesh draw, and the next free byte in it. */
+    DkMemBlock mesh_mem;
+    uint32_t mesh_off;
+    uint32_t desc_gen; /* g_nvn_desc_gen when its cached headers were last dropped */
+    /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 32 bytes of semaphores
+       for the copy engine fences, made at its first run of copies, and the
+       last payload. Service thread. */
+    DkMemBlock ce_sync_mem;
+    uint32_t ce_sync_seq;
+    /* GPU command list (GPFIFO) entries the open list makes at its submit,
+       roughly (nvn_dk.c list_ents); replay ends the list past
+       LIST_ENTS_MAX. Service thread. */
+    uint32_t list_ents;
+    /* gpu_data_invalidate (nvn_dk.c shader_inval): the shader code uploads
+       (g_code_gen) this queue's last invalidation of the instruction cache
+       covers. Service thread. */
+    uint32_t code_gen;
     /* nvn_dk.c gpu_serialize: the list being made waits for an event (bit
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */
@@ -1132,6 +1305,9 @@ static inline uint32_t nvn_pools_top(void)
 extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
+/* Bumped when game threads put placeholders over registered descriptors
+   (nvn.c stale_descs); each queue's next submit drops its cached headers. */
+extern uint32_t g_nvn_desc_gen;
 #define NVN_RESERVED_DESCRIPTORS 256 /* device info 0x11 / 0x12 */
 /* The support buffer (binding 0 of every stage), past the translator's part:
    a word that is 1 when sampler 0 is that sampler (docs/profile.md, "Shader
@@ -1321,6 +1497,19 @@ extern uint32_t g_nvn_sync_hold;
 /* The CPU address and value of the GPU semaphore a queue fence waits for
    (third_party/deko3d/o2n_dk_fence.cpp); false for other fences. */
 bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t *value);
+/* An uncompressed alias of level `level`, layer `layer` of block-compressed
+   image base in DkImageFormat format, whose texel must be base's block
+   (third_party/deko3d/o2n_dk_alias.cpp, include/o2n/bcalias.h): NULL when
+   made into *out (what it covers in *info), else why not. Checked against
+   deko3d's own layout of the level. */
+const char *o2n_dk_image_alias(DkImage *out, const DkImage *base, DkDevice dev, uint32_t level,
+                               uint32_t layer, uint32_t format, O2nBcaAlias *info);
+/* The boot self-test of such aliases (nvn_selftest.c bca_test): 0 not run,
+   1 passed, 2 failed, 3 running. Only 1 and 3 let render target, clear and
+   copy views of block-compressed textures through an alias (nvn_dk.c
+   target_view); else they are skipped as before. g_nvn_bca_test3: the same
+   for views of 3D textures (their own test, run after the first passed). */
+extern uint8_t g_nvn_bca_test, g_nvn_bca_test3;
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual
@@ -1333,6 +1522,9 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
 extern O2nSpanSet g_nvn_gpu_spans;
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off);
 void o2n_nvn_gpu_span_drop(uint32_t slot);
+/* One block's span of pool slot (a texture block that went, nvn_dk.c
+   fine_free). */
+void o2n_nvn_gpu_span_remove(uint32_t slot, uint64_t gpu, uint64_t size);
 /* Buffer addresses in 2 MiB the game's pool memory shares (game threads add
    up; the frame pacing report reads them): looked up, found by the index's
    binary search or by the walk over every pool, and the ticks they took. */
@@ -1444,6 +1636,9 @@ struct NvnXImg;
 struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, uint64_t size,
                                     uint32_t flags);
 void o2n_nvn_ximg_destroy(struct NvnXImg *x);
+/* Block mb's destroy leaves its memory's CPU attribute as it is (nvn_vpool.c);
+   false if its nvmap object could not be checked. */
+bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
 const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *off, bool near);
 /* Logs the page kind changes in depth mappings over GPU address addr's
    page, newest first (the GPU fault report). */
@@ -1466,6 +1661,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size);
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
@@ -1709,6 +1905,8 @@ bool o2n_fg_ui_plain(uint32_t tag, bool count);
 bool o2n_fg_ui_alternate(void);
 void o2n_fg_ui_flip(void);
 
+/* drawfix 8192: built-in known-good shaders (nvn_bench.c). */
+bool o2n_nvn_debug_shaders(DkDevice dev, const DkShader **vs, const DkShader **fs);
 /* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
    (scene_fxaa: FXAA on the scene first, then the upscale, mode O2N_UP_NONE
    a bilinear pass), service thread. o2n_up_scene_ready: mode (with fxaa)
@@ -1764,6 +1962,19 @@ void o2n_nvn_block_size(uint32_t format, uint32_t *bw, uint32_t *bh);
    arrived in CPU-inaccessible texture storage after nvnTextureInitialize
    (nvn.c). */
 void o2n_nvn_nocpu_sweep(void);
+#define NVN_RAW_NO 0u
+#define NVN_RAW_WAITS 1u /* a candidate: nothing converted it whole yet */
+#define NVN_RAW_INIT 2u  /* a candidate converted at its init */
+#define NVN_RAW_ALIAS 3u /* over a candidate's storage, which converts it */
+/* tex_bind_convert (nvn.c raw_bound). o2n_nvn_raw_on: boot, before the game.
+   o2n_nvn_raw_bound: service thread, a command of present n binds texture
+   slot (t its record); whether bytes were exchanged, which the GPU's caches
+   may hold as they were. o2n_nvn_raw_image: a command binds it as an image,
+   so the GPU writes it. */
+extern bool g_nvn_raw_bind;
+void o2n_nvn_raw_on(bool on);
+bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
+void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
 /* Service thread, pool_block of a finalized pool after its GPU blocks are
    gone: its converted ranges go back to the Switch 2's order (nvn.c). */
 void o2n_nvn_nocpu_pool_gone(uint32_t slot);
@@ -1776,6 +1987,13 @@ const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size);
 /* The pool (1-based slot) whose GPU block holds gpu: 0 none, -1 not known
    from the index of GPU blocks (nvn.c; any thread). */
 int o2n_nvn_gpu_pool(uint64_t gpu);
+/* The same lookup as a pool: the pool whose GPU memory holds gpu, or NULL;
+   *known false: the index cannot tell (any thread). And that pool's block
+   over a range of it. */
+NvnPoolHost *o2n_nvn_gpu_pool_host(uint64_t gpu, bool *known);
+NvnRange *o2n_nvn_pool_win(const NvnPoolHost *h, uint64_t gpu, uint64_t size);
+/* As o2n_nvn_gpu_to_cpu, also in pools mapped in parts. */
+const uint8_t *o2n_nvn_gpu_to_cpu_any(uint64_t gpu, uint64_t size);
 /* The data finalized pools left (nvn_dk.c, o2n/giveback.h O2nGbKeep) and
    memory given back with its data (keyed shader code, and kept data a
    reclaim needed). Whether the service thread notes a pool's data when the
@@ -1793,10 +2011,37 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    written since, and whether memory at addr may be given back with its data
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
+
+/* Whether the shader pack lacks key (and its shader_swap replacement). */
+bool o2n_nvn_pack_lacks(uint64_t key);
+
+/* The Switch 2 calls that do nothing here (nvn.c S2) the game made, in the
+   order first called, and the calls each got (game threads count them; the
+   frame pacing report lists them). */
+#define O2N_NVN_S2_SEEN_MAX 32
+extern const char *g_o2n_nvn_s2_name[O2N_NVN_S2_SEEN_MAX];
+extern uint32_t g_o2n_nvn_s2_calls[O2N_NVN_S2_SEEN_MAX];
+extern uint32_t g_o2n_nvn_s2_seen;
+void o2n_nvn_s2_report(void); /* logs them (nvn_dk.c) */
 bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
+bool o2n_nvn_shader_prekey(uint64_t data, uint32_t ncode, uint64_t head, uint64_t key,
+                           uint64_t cpu);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
 
+
+/* Mapped virtual-pool runs, for the raw-address table (service thread). */
+bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemList *map);
+/* Bumped (atomic add, after the change) by every change to what the
+   raw-address table is made of: a pool's whole block made, a partial block
+   that is not a texture's own made, a pool's blocks destroyed, a
+   virtual-pool run mapped or taken out. While it stays the same, a draw
+   reuses the table its command buffer had (nvn_dk.c gmem_table). */
+extern uint64_t g_o2n_gmem_gen;
+static inline void o2n_nvn_gmem_changed(void)
+{
+    __atomic_add_fetch(&g_o2n_gmem_gen, 1, __ATOMIC_RELEASE);
+}

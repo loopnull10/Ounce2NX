@@ -79,7 +79,11 @@ typedef struct {
     int64_t copy_row;    /* 0x80 SetCopyRowStride: command buffer state */
     int64_t copy_image;  /* 0x88 SetCopyImageStride */
     uint32_t drops;      /* 0x90 records dropped for lack of memory */
-    uint16_t cb_depth;   /* 0x94 inside the game's memory callback */
+    uint8_t cb_depth;    /* 0x94 inside the game's memory callback */
+    /* 0x95 bit (1 << event): the game turned that callback off
+       (O2N_NVN_CB_OFF_MASK); O2N_NVN_CB_SKIPPED: one was not called since
+       Initialize because it was off */
+    uint8_t cb_off;
     uint16_t spill_used; /* 0x96 spill blocks in the list at spill */
     /* 0x98 record bytes of this round's earlier command memory blocks (a
        round: from Initialize to the next) */
@@ -89,6 +93,29 @@ typedef struct {
        (g_o2n_nvn_cmd_remember) */
     uint32_t last_round;
 } O2nNvnCmd;
+
+#define O2N_NVN_CB_OFF_MASK 3u
+#define O2N_NVN_CB_SKIPPED 0x80u
+
+/* Memory callbacks not called, in all command buffers, because the game had
+   turned them off (nvnCommandBufferSet{Command,Control}MemoryCallbackEnabled). */
+extern uint32_t g_o2n_nvn_cb_skipped;
+
+/* What a drop lost (drops): a record put while not recording, a record
+   over O2N_NVN_REC_MAX, a record with no command memory left, a piece of
+   records with no control memory left for its entry, or a called list's
+   piece with none. */
+#define O2N_NVN_DROP_NOT_RECORDING 0u
+#define O2N_NVN_DROP_TOO_BIG 1u
+#define O2N_NVN_DROP_NO_COMMAND 2u
+#define O2N_NVN_DROP_NO_CONTROL 3u
+#define O2N_NVN_DROP_CALL 4u
+#define O2N_NVN_DROP_KINDS 5u
+/* Called at each drop when a program defines it (the runtime's nvn.c;
+   weak here): why (O2N_NVN_DROP_*), the record's op (0 for a piece) and
+   the bytes lost. The recording thread. */
+void o2n_nvn_cmd_drop_note(const O2nNvnCmd *c, uint32_t why, uint32_t op, uint64_t bytes)
+    __attribute__((weak));
 
 _Static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
 _Static_assert(offsetof(O2nNvnCmd, spill) == 0x68 && offsetof(O2nNvnCmd, round) == 0x98,
@@ -175,6 +202,10 @@ void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev);
 void o2n_nvn_cmd_fini(O2nNvnCmd *c);
 void o2n_nvn_cmd_set_callback(O2nNvnCmd *c, O2nNvnMemCb cb);
 void o2n_nvn_cmd_set_callback_data(O2nNvnCmd *c, void *data);
+/* The game turns the callback for event (O2N_NVN_OUT_OF_*_MEMORY) on or off.
+   Off, the recorder never calls it for that event: as in NVN, the game keeps
+   the memory topped up itself, and a record that does not fit is dropped. */
+void o2n_nvn_cmd_set_callback_enabled(O2nNvnCmd *c, int event, bool on);
 /* mem is the CPU address of the command memory (pool storage + offset). */
 void o2n_nvn_cmd_add_command(O2nNvnCmd *c, void *mem, size_t size);
 void o2n_nvn_cmd_add_control(O2nNvnCmd *c, void *mem, size_t size);

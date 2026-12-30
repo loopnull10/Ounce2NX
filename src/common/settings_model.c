@@ -2,13 +2,14 @@
 
 #include <string.h>
 
+#include "o2n/modeplan.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/util.h"
 
 /* Whether option k changes anything itself: a patch, a shader swap, a
-   shader_depth_off line, a gpu_max_anisotropy line or a scene_fxaa line of
-   its own. */
+   shader_depth_off line, a gpu_max_anisotropy line, a scene_fxaa line or a
+   gpu_skip line of its own. */
 static bool option_has_effect(const O2nGameInfo *gi, uint32_t k)
 {
     if (gi->max_aniso_opt[k] || (gi->scene_fxaa && gi->scene_fxaa_opt == k + 1)) {
@@ -26,6 +27,11 @@ static bool option_has_effect(const O2nGameInfo *gi, uint32_t k)
     }
     for (uint32_t i = 0; i < gi->shader_depth_off_count; i++) {
         if (gi->shader_depth_off[i].option == k + 1) {
+            return true;
+        }
+    }
+    for (uint32_t i = 0; i < gi->skip_n; i++) {
+        if (gi->skip_opt[i] == k + 1) {
             return true;
         }
     }
@@ -553,27 +559,57 @@ bool o2n_dynamic_rows(const O2nGameInfo *gi)
     return o2n_graphics_rows(gi) && o2n_floor_choices(gi) > 0 && o2n_scene_dynamic(gi);
 }
 
-void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+/* Whether a choice in the table that is on names an option of name's group
+   that gi no longer has: o2n_option_choice_gone, for the base's table or a
+   section's (a section's choices stand for their whole group in its mode). */
+static bool table_choice_gone(const O2nGameInfo *gi, char (*names)[O2N_OPTION_NAME_MAX],
+                              const bool *ons, uint32_t count, const char *name)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        bool has = false;
+        for (uint32_t k = 0; k < gi->option_count; k++) {
+            has |= strcmp(names[i], gi->option[k].name) == 0;
+        }
+        if (ons[i] && !has && o2n_option_same_group(names[i], name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Keeps the choices in a table (the base's or a section's) for options gi
+   declares, outside the upscale group, and not those of a group with a
+   chosen member gi no longer has. */
+static void prune_table(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t *count,
+                        const O2nGameInfo *gi)
 {
     bool gone[O2N_OPTION_MAX];
-    for (uint32_t i = 0; i < cfg->option_count; i++) {
-        gone[i] = o2n_option_choice_gone(gi, cfg, cfg->option_name[i]);
+    for (uint32_t i = 0; i < *count; i++) {
+        gone[i] = table_choice_gone(gi, names, ons, *count, names[i]);
     }
     uint32_t keep = 0;
-    for (uint32_t i = 0; i < cfg->option_count; i++) {
+    for (uint32_t i = 0; i < *count; i++) {
         bool known = false;
         for (uint32_t k = 0; k < gi->option_count; k++) {
-            known |= strcmp(cfg->option_name[i], gi->option[k].name) == 0 &&
-                     !in_upscale_group(gi, k);
+            known |= strcmp(names[i], gi->option[k].name) == 0 && !in_upscale_group(gi, k);
         }
         if (known && !gone[i]) {
             if (keep != i) {
-                memmove(cfg->option_name[keep], cfg->option_name[i], O2N_OPTION_NAME_MAX);
+                memmove(names[keep], names[i], O2N_OPTION_NAME_MAX);
             }
-            cfg->option_on[keep++] = cfg->option_on[i];
+            ons[keep++] = ons[i];
         }
     }
-    cfg->option_count = keep;
+    *count = keep;
+}
+
+void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+{
+    prune_table(cfg->option_name, cfg->option_on, &cfg->option_count, gi);
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        prune_table(cfg->mode[m].option_name, cfg->mode[m].option_on, &cfg->mode[m].option_count,
+                    gi);
+    }
 }
 
 /* A game whose frames are shown for whole refreshes each: with a present
@@ -852,4 +888,177 @@ void o2n_language_set(O2nConfig *cfg, uint32_t choice)
         o2n_strlcpy(cfg->language, o2n_languages[choice - 1].code, sizeof(cfg->language));
     }
     cfg->language_set = true;
+}
+
+/* --- settings per mode (the profile sections, o2n/config.h O2N_MODE_*) ------ */
+
+bool o2n_per_mode_on(const O2nConfig *cfg)
+{
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        if (o2n_config_mode_has(cfg, m)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void o2n_per_mode_clear(O2nConfig *cfg)
+{
+    memset(cfg->mode, 0, sizeof(cfg->mode));
+}
+
+void o2n_mode_view(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, O2nConfig *view)
+{
+    o2n_config_for_mode(cfg, mode, view);
+    if (gi) {
+        o2n_config_game_defaults(view, gi);
+    }
+}
+
+bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
+                         const O2nConfig *view)
+{
+    return o2n_config_mode_store(cfg, gi, mode, view);
+}
+
+/* The profiles the console can be in (sys-clk's Board::GetProfile). */
+static const uint32_t k_real_profiles[4] = {O2N_MODE_HANDHELD, O2N_MODE_CHARGING_USB,
+                                            O2N_MODE_CHARGING_OFFICIAL, O2N_MODE_DOCKED};
+
+/* Whether mode's section is in profile p's chain. */
+static bool in_chain(uint32_t p, uint32_t mode)
+{
+    for (int m = (int)p; m >= 0; m = o2n_mode_parent((uint32_t)m)) {
+        if ((uint32_t)m == mode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether key stays as profile from had it when the console changes from
+   it to profile to (o2n_mode_live_plan). */
+static bool key_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t from_p,
+                      uint32_t to_p, uint32_t key)
+{
+    static O2nConfig from, want, live;
+    char later[8];
+    o2n_mode_view(gi, cfg, from_p, &from);
+    o2n_mode_view(gi, cfg, to_p, &want);
+    o2n_mode_live_plan(gi, &from, &want, &live, later, sizeof(later));
+    switch (key) {
+    case O2N_MODE_SET_FPS:
+        return live.fps_limit != want.fps_limit;
+    case O2N_MODE_SET_RENDER:
+        return live.render_w != want.render_w || live.render_h != want.render_h;
+    case O2N_MODE_SET_DYNAMIC:
+        return live.dynamic != want.dynamic;
+    case O2N_MODE_SET_FLOOR:
+        return live.floor_w != want.floor_w || live.floor_h != want.floor_h;
+    case O2N_MODE_SET_UPSCALING:
+        return strcmp(live.upscaling, want.upscaling) != 0;
+    default:
+        return false;
+    }
+}
+
+bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key)
+{
+    if (key == O2N_MODE_SET_TEXTURE) {
+        return true;
+    }
+    if (!gi || mode >= O2N_MODE_COUNT) {
+        return false;
+    }
+    if (key == O2N_MODE_SET_FPS && !o2n_mode_fps_live(gi)) {
+        return true;
+    }
+    /* Each profile that takes this section's settings, reached from each
+       other profile the console can be in. */
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!in_chain(k_real_profiles[i], mode)) {
+            continue;
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            if (j != i && key_waits(gi, cfg, k_real_profiles[j], k_real_profiles[i], key)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row)
+{
+    return !o2n_option_live(gi, row->group && row->none_member >= 0 ? (uint32_t)row->none_member
+                                                                     : row->member[0]);
+}
+
+const char *o2n_mode_waits_note(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Applies at the next start in docked mode";
+    case O2N_MODE_CHARGING:
+        return "Applies at the next start while charging";
+    case O2N_MODE_CHARGING_USB:
+        return "Applies at the next start on a USB charger";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Applies at the next start on the official charger";
+    default:
+        return "Applies at the next start in handheld mode";
+    }
+}
+
+/* The "Settings for" choices, in the app's order. */
+static const uint32_t k_mode_choices[O2N_MODE_COUNT] = {
+    O2N_MODE_HANDHELD, O2N_MODE_CHARGING, O2N_MODE_CHARGING_USB, O2N_MODE_CHARGING_OFFICIAL,
+    O2N_MODE_DOCKED,
+};
+
+uint32_t o2n_mode_choice_count(void)
+{
+    return O2N_MODE_COUNT;
+}
+
+uint32_t o2n_mode_choice(uint32_t index)
+{
+    return index < O2N_MODE_COUNT ? k_mode_choices[index] : O2N_MODE_HANDHELD;
+}
+
+uint32_t o2n_mode_choice_index(uint32_t mode)
+{
+    for (uint32_t i = 0; i < O2N_MODE_COUNT; i++) {
+        if (k_mode_choices[i] == mode) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+const char *o2n_mode_label(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Docked";
+    case O2N_MODE_CHARGING:
+        return "Handheld (charging)";
+    case O2N_MODE_CHARGING_USB:
+        return "Handheld (USB charger)";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Handheld (official charger)";
+    default:
+        return "Handheld";
+    }
+}
+
+void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size_t outsz)
+{
+    int f = o2n_mode_fallback(cfg, mode);
+    const char *to = f >= 0 ? o2n_mode_label((uint32_t)f) : "the shared settings";
+    if (!o2n_config_mode_has(cfg, mode)) {
+        o2n_snprintf(out, outsz, "No settings of its own: uses %s", to);
+    } else {
+        o2n_snprintf(out, outsz, "Rows it does not change follow %s", to);
+    }
 }

@@ -20,6 +20,8 @@ Writes into <out dir>:
                  the keys of their vertex, hull, domain, geometry and pixel
                  shaders, '-' for a stage they do not have; one line per
                  program of two or more stages, each once
+  mesh-programs.tsv  the programs with a mesh shader: the keys of their task
+                 (or '-'), mesh and pixel (or '-') shaders, each once
   summary.txt    shaders per stage and per source, and what was skipped
 
 The key is the runtime's (src/runtime/nvn.c shader_key): the first 16 hex
@@ -29,13 +31,19 @@ digits of SHA-256 over the control section's first 0x48 bytes, with +0x30..
 Where the shaders are looked for:
   - ExeFS main (NSO): GLSLC outputs (magic 0x19866891) and BNSH files;
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
-    decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
-    archives store members uncompressed, so their BNSH files are found too;
+    decompression (magic 28 b5 2f fd, with the game's own dictionaries from
+    Pack/ZsDic.pack.zs when its frames name one) or Koei Tecmo's chunked
+    zlib; SARC archives store members uncompressed, so their BNSH files are
+    found too; so are agl's shader archive binaries (.sharcb, 'SHAB') and
+    network packages (.pck, 'NDSR') anywhere in a file, which hold the
+    engine's own shaders;
   - agl's shader archives (.sharcb, magic BAHS: the agl and gsys resource
     packs of Nintendo's engine) and agl's NDSR pack (its dynamic
-    super-resolution upscaler), loose or as SARC members; sead's primitive
-    drawer (primitive_drawer_nvn2_shader.bin): four offsets, then the two
-    control sections and code areas;
+    super-resolution upscaler), loose or as SARC members, read again by
+    their file layout, which also pairs a BAHS archive's vertex and pixel
+    shaders into programs; sead's primitive drawer
+    (primitive_drawer_nvn2_shader.bin): four offsets, then the two control
+    sections and code areas;
   - Koei Tecmo RDB data (.fdata / .rdb files: PDRK and IDRK entries): the
     G2S containers and system resources in the entries;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
@@ -56,11 +64,15 @@ Where the shaders are looked for:
     LSLGS* NVN2, GLSLC and BNSH shaders.
 An archive of these two engines whose file table cannot be read (encrypted,
 or another version) is read as plain data, like any other file; the summary
-says why.
-Shaders of other stages than vertex, hull, domain, geometry, pixel and
-compute (task, mesh, ray tracing), GLSLC outputs of the Switch 1's format
-and files in containers not listed here are not taken; the summary counts
-what was skipped. Containers of other engines need a reader of their own.
+says why. Large ones are read in ranges of their entries, in parallel.
+Task and mesh shaders are taken too (stage ts and ms in shaders.tsv):
+tools/shaders/o2n_meshbuild.py builds them, o2n_shbuild.py leaves them out.
+An NVN2 BNSH program holds them at stage pointers 7 and 8 (after compute at
+5; Ocarina of Time's Shader/ archives hold 17 task and 491 mesh shaders
+there). Shaders of other stages (ray tracing), GLSLC
+outputs of the Switch 1's format and files in containers not listed here are
+not taken; the summary counts what was skipped. Containers of other engines
+need a reader of their own.
 
 The readers are ported from nxnative's shader extractor
 (dm/gfx/tools/shader_split.py), which documents each format with the games it
@@ -97,6 +109,8 @@ SHN_MAGIC = b"SHN!"
 IDRK_SPLIT_MIN_BYTES = 64 << 20
 KPKA_SPLIT_MIN_BYTES = 16 << 20
 UE_PAK_SPLIT_MIN_BYTES = 16 << 20
+SHAB_MAGIC = b"BAHS\x0b\0\0\0"  # agl shader archive binary (.sharcb): 'SHAB' as a u32, version 0xb
+NDSR_MAGIC = b"NDSR"  # agl's neural network package (.pck)
 SMALL = "small"  # a job's third field: a file that goes into a batch
 SMALL_BYTES = 2 << 20  # larger files may be archives to split
 BATCH_FILES, BATCH_BYTES = 256, 16 << 20
@@ -104,8 +118,9 @@ NVN2_VERSION = 0xC9
 NVN2_CTL_MAGIC = CTL_MAGIC + struct.pack("<I", NVN2_VERSION)
 KEY_CTL = 0x48
 STAGES = ("vs", "hs", "ds", "gs", "ps", "cs")  # BNSH program stage order
+MESH_PTRS = ((7, "ts"), (8, "ms"))  # an NVN2 BNSH program's task and mesh stage pointers
 SPH_STAGE = {1: "vs", 2: "hs", 3: "ds", 4: "gs", 5: "ps"}
-TAKEN = set(STAGES)
+TAKEN = set(STAGES) | {"ts", "ms"}
 
 
 # --- decompressors -------------------------------------------------------------
@@ -229,8 +244,67 @@ except ImportError:
         _zstd = None
 
 
+_ZSTD_DICTS = {}
+
+
+def set_zstd_dictionaries(contents):
+    """Worker initializer: dictionary objects cannot be sent through a process pool."""
+    global _ZSTD_DICTS
+    _ZSTD_DICTS = {}
+    if _zstd is not None:
+        for raw in contents:
+            dictionary = _zstd.ZstdDict(raw)
+            previous = _ZSTD_DICTS.get(dictionary.dict_id)
+            if previous is not None and previous.dict_content != raw:
+                raise ValueError("conflicting Zstandard dictionary ID %d" % dictionary.dict_id)
+            _ZSTD_DICTS[dictionary.dict_id] = dictionary
+
+
+def load_zstd_dictionaries(romfs):
+    """Read the game's dictionaries, never external dictionaries or game-specific IDs."""
+    path = os.path.join(romfs, "Pack", "ZsDic.pack.zs")
+    if not os.path.isfile(path):
+        set_zstd_dictionaries([])
+        return []
+    if _zstd is None:
+        raise RuntimeError("%s needs Python's zstd module" % path)
+    with open(path, "rb") as f:
+        data = _zstd.decompress(f.read())  # the dictionary archive needs no dictionary
+    if len(data) < 0x20 or data[:4] != b"SARC":
+        raise ValueError("%s is not a SARC dictionary archive" % path)
+    endian = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(data[6:8])
+    if endian is None:
+        raise ValueError("%s has an invalid SARC byte order" % path)
+    header_size = struct.unpack_from(endian + "H", data, 4)[0]
+    start = struct.unpack_from(endian + "I", data, 12)[0]
+    if header_size + 12 > len(data) or data[header_size:header_size + 4] != b"SFAT":
+        raise ValueError("%s has no valid SFAT" % path)
+    fat_size, count = struct.unpack_from(endian + "HH", data, header_size + 4)
+    table = header_size + fat_size
+    if fat_size < 12 or table + count * 16 > start or start > len(data):
+        raise ValueError("%s has an invalid SARC file table" % path)
+    contents = []
+    for i in range(count):
+        a, b = struct.unpack_from(endian + "II", data, table + i * 16 + 8)
+        if a > b or start + b > len(data):
+            raise ValueError("%s has a dictionary outside its archive" % path)
+        raw = data[start + a:start + b]
+        if raw[:4] == b"\x37\xa4\x30\xec":
+            contents.append(raw)
+    set_zstd_dictionaries(contents)
+    return contents
+
+
 def zstd_decompress(d):
-    return None if _zstd is None else _zstd.decompress(bytes(d))
+    if _zstd is None:
+        return None
+    d = bytes(d)
+    dictionary_id = _zstd.get_frame_info(d).dictionary_id
+    dictionary = _ZSTD_DICTS.get(dictionary_id)
+    if dictionary_id and dictionary is None:
+        raise RuntimeError("Zstandard dictionary %d is missing; keep Pack/ZsDic.pack.zs "
+                           "in the dump's romfs folder" % dictionary_id)
+    return _zstd.decompress(d, zstd_dict=dictionary)
 
 
 # --- control sections and keys ------------------------------------------------
@@ -277,7 +351,7 @@ class Found:
         self.part_path = part_path
         self.part = None
         self.index = {}  # key -> (stage, offset, control length, code length, source)
-        self.programs = set()  # (vs, hs, ds, gs, ps) keys, "-" for none
+        self.programs = set()  # (vs, hs, ds, gs, ps) or (ts, ms, ps) keys, "-" for none
         self.skipped = collections.Counter()
 
     def close(self):
@@ -308,8 +382,13 @@ class Found:
         return st, k
 
     def program(self, taken):
-        """One container's program from the add() results of its stages."""
+        """One container's program from the add() results of its stages: a
+        graphics one (5 keys), or one with a mesh shader (task, mesh, pixel)."""
         stages = dict(t for t in taken if t and t[0] != "cs")
+        if "ms" in stages:
+            self.programs.add((stages.get("ts", "-"), stages["ms"], stages.get("ps", "-")))
+            return
+        stages.pop("ts", None)
         if len(stages) >= 2:
             self.programs.add(tuple(stages.get(st, "-") for st in STAGES[:5]))
 
@@ -400,7 +479,111 @@ def bnsh_shaders(d, base, label, found):
                 continue
             taken.append(found.add("%s#BNSH@%#x#var%d" % (label, base, v), d[a:a + nctl],
                                    d[b:b + ncode]))
+        if any(taken):
+            # An NVN2 program's task and mesh stages, read only where a
+            # pointer leads to an NVN2 control section (older BNSH records
+            # may hold other fields there).
+            for si, _st in MESH_PTRS:
+                sc = q(base + prog + 8 + 8 * si)
+                if not sc or base + sc + 0x20 > len(d):
+                    continue
+                pctl, pcode, ncode, nctl = struct.unpack_from("<QQII", d, base + sc + 8)
+                a, b = base + pctl, base + pcode
+                if (nctl < KEY_CTL or a + nctl > len(d) or b + ncode > len(d) or
+                        d[a:a + 4] != CTL_MAGIC):
+                    continue
+                taken.append(found.add("%s#BNSH@%#x#var%d" % (label, base, v), d[a:a + nctl],
+                                       d[b:b + ncode]))
         found.program(taken)
+
+
+# --- agl shader archives and network packages -----------------------------------
+
+def ctl_offsets(d, lo, hi):
+    """The NVN2 control sections (magic, version 0xc9) that start in d[lo:hi], in order."""
+    out = []
+    at = d.find(CTL_MAGIC, lo, hi)
+    while at >= 0:
+        if at % 4 == 0 and d[at + 4:at + 8] == b"\xc9\0\0\0":
+            out.append(at)
+        at = d.find(CTL_MAGIC, at + 4, hi)
+    return out
+
+
+SHAB_CTL = 0xE0  # an NVN2 control section's length, as SHAB records and NDSR packages give it
+
+
+def shab_shaders(d, base, label, found):
+    """An agl shader archive binary (.sharcb) at base: +0x08 its length, +0x14
+    where its records start, +0x18 the code area's length and +0x1c its offset
+    (the code area runs to the end). A shader binary's record is {u64 its code's
+    offset in the code area, u32 its control section's length (0xe0 for most),
+    s32 where its control section is, from the record}; the section's +0x44 is
+    the code's length. A variation's record often lies just before its control
+    section (+0x68), while variations that share a control section with others
+    point back to it. Every word that could be such a record's last is tried
+    against the control sections found (a stray match only adds an unused key).
+    The engine's own shaders are there (Ocarina of Time's Lib/agl, Lib/Terrain,
+    Lib/gsys and Shader/ApplicationPackage SARCs: culling, lighting,
+    post-processing), none of them in a BNSH or GLSLC output. The layout was
+    read from the shaders the runtime dumped: all 168 of them that no BNSH or
+    GLSLC output holds come out with the same key."""
+    if base + 0x20 > len(d):
+        return
+    total, start, ncode, pcode = struct.unpack_from("<I8xIII", d, base + 0x08)
+    if not (0 < start <= pcode <= total and pcode + ncode == total and base + total <= len(d)):
+        found.skipped["SHAB archive with a damaged header"] += 1
+        return
+    lo, cbase = base + start, base + pcode
+    lo += -(lo - base) % 4
+    ctls = set(ctl_offsets(d, lo, cbase))
+    if not ctls:
+        return
+    nw = (cbase - lo) // 4
+    words = memoryview(d)[lo:lo + 4 * nw].cast("I")
+    for i in range(nw - 3):
+        r = words[i + 3]
+        p = lo + 4 * i
+        c = p + (r - (1 << 32) if r >= 1 << 31 else r)
+        if c not in ctls:
+            continue
+        rel = words[i] | words[i + 1] << 32
+        size = words[i + 2]
+        if rel % 0x100 or not KEY_CTL <= size <= 0x1000 or c + size > cbase:
+            continue
+        n = struct.unpack_from("<I", d, c + 0x44)[0]
+        if rel + n > ncode:
+            found.skipped["SHAB record whose code is outside the code area"] += 1
+            continue
+        found.add("%s#SHAB@%#x+%#x" % (label, base, p - base), d[c:c + max(size, SHAB_CTL)],
+                  d[cbase + rel:cbase + rel + n])
+    words.release()
+
+
+def ndsr_package_shaders(d, base, label, found):
+    """An NDSR package (agl's neural networks, .pck) at base: +0x0c the entry
+    count, entries from +0x10. An entry word that is the offset (from base) of an
+    NVN2 control section is followed 8 bytes later by its code's offset; the
+    section's +0x44 is the code's length. Control sections are 0xe0 apart. Read
+    from Ocarina of Time's agl_ndsr*.pck (the upscaler's compute shaders, with
+    Ampere matrix instructions), checked against the shaders the runtime dumped."""
+    if base + 0x10 > len(d):
+        return
+    count = struct.unpack_from("<I", d, base + 0x0C)[0]
+    hi = min(len(d) - 12, base + 0x10 + 16 * count)
+    if not 0 < count < 1 << 16:
+        found.skipped["NDSR package with a damaged header"] += 1
+        return
+    for p in range(base + 0x10, hi, 4):
+        c = base + struct.unpack_from("<I", d, p)[0]
+        if c <= p or c + SHAB_CTL > len(d) or d[c:c + 4] != CTL_MAGIC or d[c + 4:c + 8] != b"\xc9\0\0\0":
+            continue
+        code = base + struct.unpack_from("<I", d, p + 8)[0]
+        n = struct.unpack_from("<I", d, c + 0x44)[0]
+        if code % 0x100 or code + n > len(d):
+            found.skipped["NDSR entry whose code is outside the package"] += 1
+            continue
+        found.add("%s#NDSR@%#x+%#x" % (label, base, c - base), d[c:c + SHAB_CTL], d[code:code + n])
 
 
 # --- agl and sead (Nintendo's engine) -------------------------------------------
@@ -617,22 +800,12 @@ def sead_prim_shaders(d, label, found):
 
 
 def scan_blob(d, label, found):
-    """GLSLC outputs and BNSH files anywhere in d; agl's and sead's
-    containers as the file or as SARC members."""
-    if d[:4] == b"BAHS":
-        bahs_shaders(d, label, found)
-        return
-    if d[:4] == b"NDSR":
-        ndsr_shaders(d, label, found)
-        return
-    if d[:4] == b"SARC":
-        for nm, m in sarc_members(d):
-            if m[:4] == b"BAHS":
-                bahs_shaders(m, "%s/%s" % (label, nm), found)
-            elif m[:4] == b"NDSR":
-                ndsr_shaders(m, "%s/%s" % (label, nm), found)
-    elif sead_prim_shaders(d, label, found):
-        return
+    """GLSLC outputs, BNSH files, agl shader archive binaries and NDSR
+    packages anywhere in d (shab_shaders, ndsr_package_shaders: the keys of
+    Ocarina of Time's engine shaders were checked with these); then agl's
+    and sead's containers as the file or as SARC members, read by their
+    layout (bahs_shaders, ndsr_shaders, sead_prim_shaders), which also
+    pairs programs. A shader that both find is kept as first found."""
     # find, not "in": on a file mapped with mmap, "in" compares single bytes
     # and never matches the 4-byte magic.
     if d.find(GLSLC_MAGIC) >= 0:
@@ -641,6 +814,26 @@ def scan_blob(d, label, found):
     while at >= 0:
         bnsh_shaders(d, at, label, found)
         at = d.find(BNSH_MAGIC, at + 8)
+    at = d.find(SHAB_MAGIC)
+    while at >= 0:
+        shab_shaders(d, at, label, found)
+        at = d.find(SHAB_MAGIC, at + 8)
+    at = d.find(NDSR_MAGIC)
+    while at >= 0:
+        ndsr_package_shaders(d, at, label, found)
+        at = d.find(NDSR_MAGIC, at + 4)
+    if d[:4] == b"BAHS":
+        bahs_shaders(d, label, found)
+    elif d[:4] == b"NDSR":
+        ndsr_shaders(d, label, found)
+    elif d[:4] == b"SARC":
+        for nm, m in sarc_members(d):
+            if m[:4] == b"BAHS":
+                bahs_shaders(m, "%s/%s" % (label, nm), found)
+            elif m[:4] == b"NDSR":
+                ndsr_shaders(m, "%s/%s" % (label, nm), found)
+    else:
+        sead_prim_shaders(d, label, found)
 
 
 # --- Koei Tecmo containers --------------------------------------------------------
@@ -804,7 +997,12 @@ def nso_image(path):
         raw = d[foff:foff + csize]
         if flags & (1 << i):
             try:
-                seg = lz4_block(raw, size)
+                if flags & 0x80:
+                    sys.path.insert(0, os.path.join(HERE, "..", "host"))
+                    from o2n_zbic import decompress as zbic_decompress
+                    seg = zbic_decompress(bytes(raw), size)
+                else:
+                    seg = lz4_block(raw, size)
             except Exception as e:
                 raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the dump "
                                  "again." % (path, name, e)) from None
@@ -1445,6 +1643,7 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     exefs, romfs, out = args
+    dictionaries = load_zstd_dictionaries(romfs)
     main_nso = os.path.join(exefs, "main")
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
@@ -1491,7 +1690,8 @@ def main():
     conflicts = []
     results = {}
     programs = set()
-    with cf.ProcessPoolExecutor(jobs_n) as ex:
+    with cf.ProcessPoolExecutor(jobs_n, initializer=set_zstd_dictionaries,
+                                initargs=(dictionaries,)) as ex:
         futures = [ex.submit(scan_files, n, group, out, nros)
                    for n, group in enumerate(batches(jobs))]
         done = 0
@@ -1523,14 +1723,23 @@ def main():
         f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
         for k in sorted(keys):
             f.write("%s\t%s\t%s\t%d\t%d\t%d\t%s\n" % keys[k])
+    graphics = sorted(p for p in programs if len(p) == 5)
+    mesh = sorted(p for p in programs if len(p) == 3)
     with open(os.path.join(out, "programs.tsv"), "w") as f:
         f.write("\t".join(STAGES[:5]) + "\n")
-        for prog in sorted(programs):
+        for prog in graphics:
+            f.write("\t".join(prog) + "\n")
+    with open(os.path.join(out, "mesh-programs.tsv"), "w") as f:
+        f.write("ts\tms\tps\n")
+        for prog in mesh:
             f.write("\t".join(prog) + "\n")
     by_stage = collections.Counter(v[1] for v in keys.values())
     lines = ["shaders: %d (%s)" % (len(keys), ", ".join("%s %d" % (s, by_stage[s])
-                                                         for s in STAGES if by_stage[s]))]
-    lines.append("graphics programs of two or more stages in the containers: %d" % len(programs))
+                                                         for s in STAGES + ("ts", "ms")
+                                                         if by_stage[s]))]
+    lines.append("graphics programs of two or more stages in the containers: %d" % len(graphics))
+    lines.append("programs with a mesh shader: %d (%d with a task shader)" % (
+        len(mesh), sum(p[0] != "-" for p in mesh)))
     lines.append("by source (where each key was first found):")
     for label, n in per_src.most_common():
         lines.append("  %7d %s" % (n, label))

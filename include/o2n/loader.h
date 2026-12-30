@@ -25,7 +25,9 @@
 #include "o2n/nso.h"
 
 /* The runtime's newlib heap. It also holds the GPU driver's transfer
-   memory (O2N_NV_TRANSFERMEM, src/runtime/gfx_service.c). */
+   memory (O2N_NV_TRANSFERMEM, src/runtime/gfx_service.c). A profile with
+   more of that (gpu_driver_mib) grows it at the boot's start
+   (o2n_launcher_heap_grow); o2n_launcher_heap() is its size then. */
 #define O2N_LAUNCHER_HEAP (80ULL << 20)
 #define O2N_HEAP_ALIGN 0x200000ULL
 
@@ -53,7 +55,14 @@ uint64_t o2n_loader_find(uint64_t size, uint64_t guard, uint64_t lo, uint64_t hi
    4 KiB where they do not even line up to 64 KiB. */
 uint64_t o2n_loader_find_for(uint64_t src, uint64_t size, uint64_t guard);
 
-/* Resizes the heap to O2N_LAUNCHER_HEAP + extra (extra 2 MiB aligned) and
+/* The launcher heap's size: O2N_LAUNCHER_HEAP, and what
+   o2n_launcher_heap_grow added. */
+uint64_t o2n_launcher_heap(void);
+/* Boot, before anything sits past the launcher heap (no extra): grows it by
+   more bytes (2 MiB aligned), newlib's heap with it. Returns the result of
+   the heap resize; on failure nothing changed. */
+uint32_t o2n_launcher_heap_grow(uint64_t more);
+/* Resizes the heap to o2n_launcher_heap() + extra (extra 2 MiB aligned) and
  * returns the address right after the launcher heap. */
 uint32_t o2n_heap_set_extra(uint64_t extra, uint64_t *extra_base);
 uint64_t o2n_heap_base(void);

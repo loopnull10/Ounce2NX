@@ -10,6 +10,11 @@ calls and services, and the graphics.
 
 Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
 Fever, Fast Fusion, Mewgenics and Donkey Kong Bananza (experimental).
+This fork also carries two experimental profiles from
+[arthur-moebios/Ounce2NX](https://github.com/arthur-moebios/Ounce2NX): Zelda:
+Ocarina of Time, which plays with cuts and frame-rate drops
+([its page](../games/oot-test/README.md)), and Mario Kart World, which is not
+playable yet ([its page](../games/mario-kart-world/README.md)).
 
 ### Does it work on stock firmware?
 

@@ -16,6 +16,12 @@ namespace Ryujinx.Graphics.Shader
         // say it (the NVN2 control section does).
         bool QueryGeometryLayerViewportRelative() => false;
 
+        // Ounce2NX: whether a byte or half-word store to shared memory is two atomics on its word, an AND that clears its bits and an OR
+        // that sets them, in place of a compare-and-swap loop (SharedStoreSmallIntCas). The same when no two threads store to the same
+        // bits at once, which is a race in the shader either way; the loop tries again whenever a neighbouring thread changed another byte
+        // of the word in between, as a mesh shader's threads do with its primitive index bytes (Ocarina of Time: all 491 mesh shaders).
+        bool QueryHostSharedStoreAtomics() => false;
+
         // nxnative: the generic attributes (bit = location) a pass-through geometry shader translated without its next
         // stage forwards; -1: all of them. The hardware forwards what the program's stages link; offline that is not
         // known.
@@ -93,6 +99,15 @@ namespace Ryujinx.Graphics.Shader
         int[] QueryAmpereStageMemory()
         {
             return null;
+        }
+
+        /// <summary>
+        /// Ounce2NX: a task or mesh shader translated as compute: the byte offset in c[0] of its stage's storage buffer table (0x670 task, 0x770 mesh), whose reads go
+        /// to compute's table (0x310) instead, where the host puts that stage's storage buffers; -1 for other shaders.
+        /// </summary>
+        int QueryAmpereStageSsboTable()
+        {
+            return -1;
         }
 
         /// <summary>
@@ -311,6 +326,19 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Ounce2NX: queries host about the deepest operation tree a temporary's expression may have and still be
+        /// moved into its use (AstOptimizer). 0, the default, has no limit. A long chain of single-use partial sums
+        /// otherwise becomes one tree at its last use: every value the chain reads stays live up to there (uam's
+        /// register allocation gave up on a pixel shader that keeps 192 texture results so). Deeper ones stay
+        /// assignments where the program computed them.
+        /// </summary>
+        /// <returns>The depth limit, or 0 for none</returns>
+        int QueryHostExpressionDepthLimit()
+        {
+            return 0;
+        }
+
+        /// <summary>
         /// Ounce2NX: queries host about whether every loop ends after LoopGuardRounds rounds, so a loop whose bound or
         /// exit comes from memory that reads differently on the host cannot keep the GPU busy for good.
         /// </summary>
@@ -469,6 +497,16 @@ namespace Ryujinx.Graphics.Shader
         /// </summary>
         /// <returns>True if the host takes them from registers, false if only constant ones (GLSL's textureGatherOffsets)</returns>
         bool QueryHostSupportsNonConstantTextureGatherOffsets()
+        {
+            return QueryHostSupportsNonConstantTextureOffset();
+        }
+
+        /// <summary>
+        /// Queries host support for a single offset that is not a constant on a lookup other than a gather
+        /// (texelFetchOffset, textureOffset, textureLodOffset, textureGradOffset).
+        /// </summary>
+        /// <returns>True if the host takes it from a register, false if only a constant one (GLSL, where only textureGatherOffset takes a register)</returns>
+        bool QueryHostSupportsNonConstantSampleOffset()
         {
             return QueryHostSupportsNonConstantTextureOffset();
         }

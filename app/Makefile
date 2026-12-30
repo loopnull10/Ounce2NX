@@ -35,15 +35,23 @@ APP_TITLE   := Ounce2NX game runtime
 # The append of a submission entry is wrapped to hand the driver at most
 # KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
-# for the GPU fault report (nvn_dk.c).
+# for the GPU fault report (nvn_dk.c). The GPU channel's command list ring
+# allocation is wrapped so the game's queues get a bigger ring (nvn_dk.c).
+# libnx's fence wait is wrapped to time deko3d's own waits for a queue's GPU
+# inside the service thread's submits (nvn_dk.c, EVT132).
 # The default display open is wrapped to keep libnx's display: vi opens a
 # display once per client, and the game's vsync event needs it (gfx_service.c).
 # deko3d's 2D engine blit is wrapped to give it an image's true width
-# (third_party/deko3d/o2n_dk_blit.cpp).
+# (third_party/deko3d/o2n_dk_blit.cpp). libnx's nvmap handle and GPU mapping
+# calls are wrapped to count them and to refuse new ones before the GPU
+# driver's memory for the process runs out (gfx_service.c, o2n/nvroom.h).
 DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelAppendEntry \
-                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
+                 -Wl,--wrap=nvFenceWait -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D) \
+                 -Wl,--wrap=nvMapCreate -Wl,--wrap=nvMapClose -Wl,--wrap=nvAddressSpaceMap \
+                 -Wl,--wrap=nvAddressSpaceMapFixed -Wl,--wrap=nvAddressSpaceUnmap
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -153,10 +161,15 @@ $(OFILES_SRC): $(HFILES_BIN)
 # Code that runs on game threads (SVC gate, IPC trace, crash handler and the
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
-# its span lookup runs on game threads.
+# its span lookup runs on game threads. heapalias.o maps the aliased heap for
+# the gate's commits on game threads; pinfault.o's entry runs on the faulting
+# game thread (its helpers' start-up allocates on the launcher thread only).
+# zram.o is not here: it calls newlib's memcpy, and the exception entry saves
+# every SIMD register around o2n_zram_fault.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o
+                    heapfree.o freedrop.o freekeep.o pack.o giveback.o \
+                    misalign.o packcard_io.o heapalias.o pinfault.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib
@@ -194,7 +207,8 @@ movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
 
 # deko3d 0.5.0's command buffer (third_party/deko3d, upstream's file) with
-# o2n-deko3d.patch applied here (its clear fix), built with the flags of
+# o2n-deko3d.patch applied here (its clear fix and the render enable call
+# o2n_dkCmdBufSetRenderEnable), built with the flags of
 # deko3d's release build. Linked ahead of -ldeko3d, it replaces the
 # library's dk_cmdbuf.o (it defines all of that member's symbols).
 DK_DIR      := $(TOPDIR)/../third_party/deko3d
@@ -241,6 +255,30 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+# An uncompressed alias of a block-compressed image's level, checked against
+# deko3d's own layout (o2n_dk_alias.cpp, our own; include/o2n/bcalias.h).
+o2n_dk_alias.o: $(DK_DIR)/o2n_dk_alias.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -I$(TOPDIR)/../include -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_alias.o
+$(OUTPUT).elf: o2n_dk_alias.o
+-include o2n_dk_alias.d
+# Sparse texture layouts and descriptors (third_party/deko3d/README.md,
+# ported from kbdfh98uv/Ounce2NX-MKW 21460eb): deko3d 0.5.0's dk_image.cpp
+# and maxwell/tic_generate.cpp with the sparse patches. Linked ahead of
+# -ldeko3d, they replace the library's dk_image.o and tic_generate.o.
+o2n_dk_sparse_layout.cpp: $(DK_DIR)/source/dk_image.cpp $(DK_DIR)/o2n-deko3d-sparse-layout.patch
+	@echo o2n-deko3d-sparse-layout.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-sparse-layout.patch
+o2n_dk_sparse_tic.cpp: $(DK_DIR)/source/maxwell/tic_generate.cpp $(DK_DIR)/o2n-deko3d-sparse-tic.patch
+	@echo o2n-deko3d-sparse-tic.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-sparse-tic.patch
+o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o: %.o: %.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -I$(TOPDIR)/../include -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o
+$(OUTPUT).elf: o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o
+-include o2n_dk_sparse_layout.d o2n_dk_sparse_tic.d
 endif
 
 %.bin.o %_bin.h : %.bin

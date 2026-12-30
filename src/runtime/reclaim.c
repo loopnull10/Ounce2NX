@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/cardwhen.h"
 #include "o2n/blockkeep.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
@@ -18,6 +19,9 @@
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
+#include "o2n/pack.h"
+#include "o2n/packcard.h"
+#include "o2n/packpolicy.h"
 #include "o2n/reclaim.h"
 #include "o2n/heapalias.h"
 #include "o2n/oompass.h"
@@ -25,12 +29,15 @@
 #include "o2n/zlap.h"
 #include "o2n/zram.h"
 
+extern uint64_t g_o2n_unpin_count; /* commit_asm.s: pinned threads let go at the entry */
+
 /* A pass runs when less than this is free in the process. The NVN service
    keeps 128 MiB free for the game's own heap when it maps GPU memory
    (GPU_MAP_HEADROOM), so this leaves room for GPU memory on top. */
 #define RECLAIM_BELOW (512ull << 20)
 /* At most this much per pass, and passes at least this far apart (ns). */
 #define RECLAIM_MAX_PASS (512ull << 20)
+#define RECLAIM_EVERY_NS (2000ull * 1000000ull)
 #define RECLAIM_NOW_EVERY_NS (250ull * 1000000ull)
 /* Runs shorter than this many pages are left: each run the kernel unmaps
    splits its memory blocks, which come from the title's system resource. */
@@ -45,6 +52,9 @@
 #define RECLAIM_PAUSE_NS (8ull * 1000000ull)
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
+/* A pause waits this long for a thread to leave a preemption-free section of
+   the SDK (microseconds long), then gives up (o2n/reclaim.h o2n_pause_thread). */
+#define PAUSE_SECTION_NS (500ull * 1000ull)
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
 /* A pass no game thread waits for keeps the background form at any free
    memory, at the pace o2n/rpace.h sets (probation, no squeezes of chunks
@@ -58,6 +68,9 @@
    drops to a lower rate after slow frames stays there. A light pass gives
    back less a second. Below RECLAIM_LIGHT the background pass takes over. */
 #define RECLAIM_LIGHT O2N_RPACE_LIGHT
+/* With the LZ4 packing on (o2n/pack.h), below this much free every pass is
+   urgent, as in the fork before reclaim_urgent_below_mib (its RECLAIM_URGENT). */
+#define RECLAIM_PACK_URGENT (256ull << 20)
 #define RECLAIM_LIGHT_PAUSE_NS (1500ull * 1000ull)
 #define RECLAIM_LIGHT_GAP_NS (45ull * 1000000ull)
 /* A pass for a failed map gives back this much on top at most; it ends
@@ -96,6 +109,16 @@
 #define RECLAIM_WAIT_PRIORITY 0x2D
 #define RECLAIM_ASIDE_CORE 1
 #define RECLAIM_ASIDE_CORES 0x6
+/* Packing in a hurry (PACK_HURRY) reads above the game's threads, but just
+   below the graphics service (26, gfx_service.c) and off core 0, or the
+   game's main thread would stand still for a whole stage. */
+#define RECLAIM_HURRY_PRIORITY 27
+#define RECLAIM_HURRY_CORE 1
+#define RECLAIM_HURRY_CORES 0x6
+/* A read of the game's memory that may fault, from a thread lowered for one
+   of those (o2n_reclaim_read_up): the supervisor's own priority (boot.c
+   SUPERVISOR_PRIORITY), above every game thread. */
+#define RECLAIM_READ_PRIORITY 24
 #define RECLAIM_MAX_RUNS 16384
 /* A prescan reads at most this many chunks (1 GiB at 64 KiB); the next one
    goes on from there. */
@@ -160,7 +183,97 @@ static struct {
     /* Of those given back, runs the game had made a pool over again (only
        for a map that failed), and runs left because of that. */
     uint64_t kept_reused_runs, kept_reused_left;
+    uint64_t pack_bytes; /* packed by passes, in all */
+    uint64_t sections;   /* pauses given up for a thread that stayed in a section */
+    /* Packing pauses that could not pause the game (not for a section), the
+       last such result, and threads not started yet that pauses went past. */
+    uint64_t pack_stopped, pack_unstarted;
+    uint32_t pack_stop_rc;
 } g_stat;
+
+/* memory_backoff_ms (o2n/config.h). Near the limit (EVT121, EVT124, EVT127)
+   the graphics service's own passes, run before it refuses GPU memory
+   (o2n_reclaim_now), scanned and then packed for up to PACK_STAGE_NS every
+   RECLAIM_NOW_EVERY_NS; the stages packed 0-4 MiB in 254-305 ms each, and
+   game threads waited 178-348 ms a frame on the service ("service thread 359
+   ms, most in pool range"). With a backoff, what found under BACKOFF_WORTH
+   is not run again for that long: a packing stage (in any pass but the
+   supervisor's for a game thread waiting after a failed map, or packing
+   ahead), and a service pass (the GPU map is then refused at once, as after
+   a pass that found too little; the supervisor's passes go on). */
+#define BACKOFF_WORTH (1ull << 20)
+static uint64_t g_backoff_ns;
+static u64 g_pack_quiet_until, g_now_quiet_until; /* system ticks; 0: none */
+static uint64_t g_pack_quiets, g_pack_skips, g_now_quiets, g_now_skips;
+static bool g_service_ran; /* the service's last o2n_reclaim_now ran a pass (service thread) */
+
+/* EVT162: a graphics service pass (o2n_reclaim_now) runs no packing stage
+   itself. EVT161: each ran one of up to PACK_STAGE_NS at the service's
+   priority, and every game thread calling the service waited for it (pool 73
+   buffer blocks: 343-358 ms a call; frames of 350-880 ms, "pool range" 44 ms
+   a frame on average). EVT159-160 ran no service pass for buffer windows, and
+   without those stages packing fell behind and the game ran out of memory.
+   So the pass leaves what it still wants in g_pack_ask, and the supervisor's
+   next tick (pack_asked) packs it, at most every RECLAIM_NOW_EVERY_NS like the
+   service's passes, reading at the low priority of its own stages. */
+static uint64_t g_pack_ask;
+static u64 g_pack_ask_last;
+static uint64_t g_pack_asks, g_pack_ask_stages, g_pack_ask_bytes, g_pack_ask_ns;
+static uint64_t g_pack_asks_busy;   /* left while the supervisor was in a pass or stage */
+static uint64_t g_pack_ask_hurried; /* stages that read in a hurry (PACK_HURRY) */
+
+static void pack_ask(uint64_t want)
+{
+    if (want > __atomic_load_n(&g_pack_ask, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_pack_ask, want, __ATOMIC_RELEASE);
+    }
+    g_pack_asks++;
+}
+
+/* memory_pack_steady (o2n/config.h, EVT167): below this much free the
+   supervisor goes on packing between its passes while the stages pay
+   (pack_steady). Bytes; 0: off. */
+static uint64_t g_steady_below;
+
+void o2n_reclaim_set_steady(uint32_t mib)
+{
+    g_steady_below = (uint64_t)mib << 20;
+}
+
+/* memory_pack_burst (o2n/config.h, EVT168; pack_burst): O2N_PACK_BURST_OFF,
+   _ON, _URGENT or _AUTO (o2n/packpolicy.h). */
+static uint32_t g_burst_pack;
+
+void o2n_reclaim_set_burst(uint32_t mode)
+{
+    g_burst_pack = mode;
+}
+
+void o2n_reclaim_set_backoff(uint32_t ms)
+{
+    g_backoff_ns = (uint64_t)ms * 1000000ull;
+}
+
+static bool quiet_now(const u64 *until)
+{
+    u64 u = __atomic_load_n(until, __ATOMIC_RELAXED);
+    return g_backoff_ns && u && (int64_t)(armGetSystemTick() - u) < 0;
+}
+
+/* After something asked for `asked` bytes gave back got: quiet for the
+   backoff if it found too little. Logs the first time for each kind. */
+static void quiet_after(u64 *until, uint64_t *count, uint64_t got, uint64_t asked,
+                        const char *what)
+{
+    if (!g_backoff_ns || got >= BACKOFF_WORTH || got >= asked) {
+        return;
+    }
+    __atomic_store_n(until, armGetSystemTick() + armNsToTicks(g_backoff_ns), __ATOMIC_RELAXED);
+    if ((*count)++ == 0) {
+        O2N_INFO("memory reclaim: %s found %lu KiB; off for %lu ms (memory_backoff_ms)", what,
+                 (unsigned long)(got >> 10), (unsigned long)(g_backoff_ns / 1000000ull));
+    }
+}
 
 void o2n_pause_lock(void)
 {
@@ -169,9 +282,19 @@ void o2n_pause_lock(void)
     }
 }
 
+bool o2n_pause_trylock(void)
+{
+    return !__atomic_exchange_n(&g_pause_lock, 1, __ATOMIC_ACQUIRE);
+}
+
 void o2n_pause_unlock(void)
 {
     __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
+}
+
+bool o2n_pause_lock_taken(void)
+{
+    return __atomic_load_n(&g_pause_lock, __ATOMIC_ACQUIRE) != 0;
 }
 
 static uint64_t free_bytes(void)
@@ -253,7 +376,8 @@ static bool g_scan_bg;
    user exception slot, which a game thread waiting for memory after a
    failed map holds for up to 100 ms at a time (commit_asm.s) while it waits
    for this very pass. The reads still go through o2n_safe_all_zero for a
-   page locked after the query. */
+   page locked after the query (an IPC request's buffer), at the supervisor's
+   own priority (scan_chunk, o2n_reclaim_read_up). */
 static int scan_all_zero(const void *p, size_t n)
 {
     uint64_t a = (uint64_t)(uintptr_t)p;
@@ -292,8 +416,10 @@ static bool scan_chunk(void *ctx, uint64_t addr)
         return true;
     }
     g_scan.chunks++;
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
     int32_t z = o2n_commit_zero_runs(&g_o2n_commit, addr, RECLAIM_MIN_PAGES, scan_all_zero,
                                      add_run, NULL);
+    o2n_reclaim_read_down(up);
     if (z > 0) {
         g_scan.zero_pages += (uint64_t)z;
     }
@@ -336,7 +462,9 @@ static void own_range(void)
     }
     uint64_t hi = alias + size;
     if (g_o2n_gate.lazy) {
-        hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_b;
+        hi = g_o2n_gate.pack_store ? g_o2n_gate.pack_store
+             : g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side
+                                    : g_o2n_gate.lazy_b;
     }
     g_own_lo = (alias + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
     g_own_hi = hi & ~(OWN_CHUNK - 1);
@@ -364,11 +492,17 @@ static int span_cmp(const void *a, const void *b)
 }
 
 /* The pools' spans, sorted and merged. False if there are too many. */
+static bool g_spans_for_pack; /* own_spans lists what packing leaves out */
+
 static bool own_spans(void)
 {
     g_nspans = 0;
     g_spans_full = false;
-    o2n_nvn_pool_spans(add_span, NULL);
+    if (g_spans_for_pack) {
+        o2n_nvn_pool_spans_pack(add_span, NULL);
+    } else {
+        o2n_nvn_pool_spans(add_span, NULL);
+    }
     if (g_spans_full) {
         return false;
     }
@@ -406,13 +540,13 @@ static bool in_spans(uint64_t addr, uint64_t size)
 /* 1 if the chunk reads all zero, 0 if not, -1 if a page could not be read. */
 static int own_chunk_zero(uint64_t addr)
 {
-    for (uint64_t off = 0; off < OWN_CHUNK; off += OWN_PAGE) {
-        int z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
-        if (z != 1) {
-            return z;
-        }
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
+    int z = 1;
+    for (uint64_t off = 0; off < OWN_CHUNK && z == 1; off += OWN_PAGE) {
+        z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
     }
-    return 1;
+    o2n_reclaim_read_down(up);
+    return z;
 }
 
 /* With own-memory reclaims: consecutive all-zero chunks become runs of at most
@@ -764,8 +898,9 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                   int *more)
 {
     uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint8_t at[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
-    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    uint32_t n = o2n_gate_threads_at(handles, at, O2N_GATE_MAX_THREADS);
     bool ok = true;
     u64 self = 0;
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
@@ -782,7 +917,14 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             ok = false;
             continue;
         }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        Result rc = o2n_pause_thread(handles[i], at[i], PAUSE_SECTION_NS);
+        if (rc == O2N_PAUSE_SECTION) { /* the pass stops, and the game goes on */
+            g_stat.last_rc = rc;
+            g_stat.sections++;
+            n = i;
+            ok = false;
+            break;
+        }
         paused[i] = R_SUCCEEDED(rc);
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
@@ -925,6 +1067,437 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     return ok;
 }
 
+/* Packing (o2n/pack.h): chunks are read (and the cold ones compressed) while
+   the game runs, at a low priority, then packed in one pause (each checked
+   unchanged, outside every pool and every SVC in flight). PACK_BATCH chunks
+   at most a pause, PACK_PREP_NS of reading before it; a stage packs at most
+   PACK_MAX_PASS and stops after PACK_STAGE_NS (run 31: a stage with no
+   bound ran 25 s, the game slowed down and the status lines stopped).
+   A stage that reads at a low priority takes PACK_PREP_LOW_NS before each
+   pause: in EVT162 the 6 ms gave some 7 chunks a pause and 165-180 in the
+   27 pauses of a stage, each pause 2.3-2.5 ms whatever it packed. A longer
+   window only lets more chunks change before the pause, which checks each
+   one's hash again. At the service's or the supervisor's priority it was 6
+   ms too, some 12 chunks a pause. */
+#define PACK_BATCH 48
+#define PACK_PREP_NS (16ull * 1000000ull)
+#define PACK_PREP_LOW_NS (25ull * 1000000ull)
+#define PACK_STAGE_NS (300ull * 1000000ull)
+/* Below PACK_HURRY free (or after a failed map), packing reads above the
+   game's threads (RECLAIM_HURRY_PRIORITY), as the service's stages did up to
+   EVT161. EVT162 packed 7-11 MiB a stage at the low priority while the game
+   loaded: 17911 buffers got no memory below the headroom, and a second run
+   went from 66 MiB free to none in 4 s and ended there. A tester's run in
+   another scene packed 4 MiB of 156 asked (issue #1 of
+   arthur-moebios/Ounce2NX, WhiteCoreWebUI, who reads at the supervisor's
+   priority when little is free). Only while it pays: after a stage that gave
+   less than PACK_WORTH the next one reads at the low priority, for in a
+   settled scene with little free nothing cold is left to find. Below
+   PACK_SELF the supervisor packs without being asked: while stages give
+   PACK_WORTH or more, else every RECLAIM_EVERY_NS. */
+#define PACK_HURRY (96ull << 20)
+#define PACK_SELF (64ull << 20)
+#define PACK_WORTH (4ull << 20)
+#define PACK_MAX_PASS (96ull << 20)
+static uint64_t g_pack_cursor;
+static uint64_t g_pack_own_cursor;
+static uint64_t g_pack_read;
+static bool g_pack_full;
+static bool g_pack_own; /* the game's own memory is packed too */
+static uint32_t g_pack_turn; /* lazy and own batches take turns */
+static uint64_t g_pack_last_got = UINT64_MAX; /* what the last stage packed */
+static bool g_pack_paid;     /* PACK_WORTH or more, or all it was asked for */
+static u64 g_pack_stage_end; /* when it ended */
+static bool g_pack_yields;   /* a stage that ends once a map has failed (pack_steady) */
+static bool g_pack_seen_only; /* a stage over the chunks read before (pack_burst) */
+static bool g_pack_bursting;  /* pack_burst's stages */
+static struct {
+    uint64_t addr, hash;
+} g_pack_cand[PACK_BATCH];
+
+static uint32_t pack_pick(uint64_t *scanned, uint64_t total, uint64_t prep_ns)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    uint32_t n = 0;
+    u64 t0 = armGetSystemTick();
+    while (n < PACK_BATCH && *scanned < total) {
+        uint64_t idx = g_pack_cursor < total ? g_pack_cursor : 0;
+        g_pack_cursor = idx + 1;
+        (*scanned)++;
+        uint64_t a = c->base + (idx << c->shift);
+        if (!o2n_commit_mapped(c, a) || o2n_commit_has_holes(c, a) || skipped(a) ||
+            !o2n_pack_candidate(a) || (g_pack_seen_only && !o2n_pack_seen(a))) {
+            continue;
+        }
+        uint64_t h;
+        g_pack_read++;
+        int r = o2n_pack_prepare(a, &h);
+        if (r > 0) {
+            g_pack_cand[n].addr = a;
+            g_pack_cand[n].hash = h;
+            n++;
+        } else if (r < 0) {
+            g_pack_full = true;
+            break;
+        }
+        if (armTicksToNs(armGetSystemTick() - t0) >= prep_ns) {
+            break;
+        }
+    }
+    return n;
+}
+
+/* The same over the memory the game maps itself: plain blocks found by
+   QueryMemory, outside every NVN pool (own_spans, made by the stage), not
+   given back, not data a finalized pool left (O2nGbKeep). */
+static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total, uint64_t prep_ns)
+{
+    uint32_t n = 0;
+    u64 t0 = armGetSystemTick();
+    uint64_t at = g_pack_own_cursor >= g_own_lo && g_pack_own_cursor < g_own_hi
+                      ? g_pack_own_cursor
+                      : g_own_lo;
+    uint64_t wraps = 0;
+    while (n < PACK_BATCH && *scanned < total && wraps < 2 && !g_pack_full) {
+        if (at >= g_own_hi) {
+            at = g_own_lo;
+            wraps++;
+            continue;
+        }
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+            at = g_own_hi;
+            continue;
+        }
+        uint64_t bend = mi.addr + mi.size < g_own_hi ? mi.addr + mi.size : g_own_hi;
+        if (mi.type != 0x05 || mi.perm != Perm_Rw || mi.attr != 0) {
+            at = bend;
+            continue;
+        }
+        uint64_t c = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
+        bool early = false;
+        for (; c + OWN_CHUNK <= bend; c += OWN_CHUNK) {
+            if (n >= PACK_BATCH || g_pack_full) {
+                early = true;
+                break;
+            }
+            (*scanned)++;
+            if (in_spans(c, OWN_CHUNK) || o2n_gb_is_out(&g_o2n_gb, c) ||
+                o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, c, OWN_CHUNK) ||
+                !o2n_pack_candidate(c) || (g_pack_seen_only && !o2n_pack_seen(c))) {
+                continue;
+            }
+            uint64_t h;
+            g_pack_read++;
+            int r = o2n_pack_prepare(c, &h);
+            if (r > 0) {
+                g_pack_cand[n].addr = c;
+                g_pack_cand[n].hash = h;
+                n++;
+            } else if (r < 0) {
+                g_pack_full = true;
+                break;
+            }
+            if (armTicksToNs(armGetSystemTick() - t0) >= prep_ns) {
+                c += OWN_CHUNK;
+                early = true;
+                break;
+            }
+        }
+        at = early && c < bend ? c : bend;
+        if (armTicksToNs(armGetSystemTick() - t0) >= prep_ns) {
+            break;
+        }
+    }
+    g_pack_own_cursor = at;
+    return n;
+}
+
+/* One pause: packs the prepared chunks. False if the game could not be
+   paused safely. */
+static bool pack_batch(uint32_t n, uint64_t *got)
+{
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint8_t at[O2N_GATE_MAX_THREADS];
+    bool paused[O2N_GATE_MAX_THREADS];
+    uint32_t later[O2N_GATE_MAX_THREADS], nlater = 0;
+    bool section = false;
+    /* No shader code drop may unmap a chunk this pause reads (o2n/pack.h). */
+    if (!o2n_pack_pause_begin()) {
+        for (uint32_t i = 0; i < n; i++) {
+            o2n_pack_cancel(g_pack_cand[i].addr);
+        }
+        return true;
+    }
+    uint32_t nt = o2n_gate_threads_at(handles, at, O2N_GATE_MAX_THREADS);
+    bool ok = true;
+    u64 self = 0;
+    svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    const bool batch = o2n_pack_batch_begin(); /* the pack lock before the pause lock */
+    o2n_pause_lock();
+    u64 t0 = armGetSystemTick();
+    for (uint32_t i = 0; i < nt; i++) {
+        u64 tid = 0;
+        paused[i] = false;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
+            ok = false;
+            continue;
+        }
+        Result rc = o2n_pause_thread(handles[i], at[i], PAUSE_SECTION_NS);
+        if (rc == O2N_PAUSE_SECTION) { /* this pause is off: the next one tries again */
+            g_stat.sections++;
+            nt = i;
+            section = true;
+            ok = false;
+            break;
+        }
+        paused[i] = R_SUCCEEDED(rc);
+        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+            continue;
+        }
+        /* As in a reclaim pass: a thread not started yet (InvalidState) is
+           tried again once the others are paused. MKW makes one it does not
+           start during its first loading: up to then every packing pause
+           stopped at it, and nothing was ever packed (29600 chunks read and
+           let go in one run). */
+        s32 idx = -1;
+        if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
+            if (rc == KERNELRESULT(InvalidState)) {
+                later[nlater++] = i;
+                continue;
+            }
+            g_stat.pack_stop_rc = rc;
+            ok = false;
+        }
+    }
+    for (uint32_t k = 0; ok && k < nlater; k++) {
+        uint32_t i = later[k];
+        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        paused[i] = R_SUCCEEDED(rc);
+        if (!paused[i] && rc != KERNELRESULT(InvalidState) && rc != KERNELRESULT(InvalidHandle)) {
+            g_stat.pack_stop_rc = rc;
+            ok = false;
+        }
+        g_stat.pack_unstarted += !paused[i];
+    }
+    g_stat.pack_stopped += !ok && !section;
+    bool done[PACK_BATCH] = {0};
+    if (ok) {
+        memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+        o2n_nvn_pool_spans_pack(skip_range, NULL);
+        g_nheld_own = 0;
+        g_held_full = false;
+        if (!o2n_gate_inflight(held_range, NULL)) {
+            g_stat.refused++;
+            ok = false;
+        }
+    }
+    if (ok) {
+        g_stat.pauses++;
+        g_spans_for_pack = true;
+        bool own_ok = g_pack_own && own_spans() && !g_held_full;
+        g_spans_for_pack = false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t a = g_pack_cand[i].addr;
+            if (o2n_commit_inside(&g_o2n_commit, a) ? skipped(a)
+                                                    : !own_ok || in_spans(a, OWN_CHUNK) ||
+                                                          held_by_svc(a, OWN_CHUNK)) {
+                continue;
+            }
+            done[i] = o2n_pack_commit(a, g_pack_cand[i].hash);
+            /* In a burst what a map can have now counts: a chunk that does not
+               compress is worth its 64 KiB once it is on the card. */
+            if (done[i] && !(g_pack_bursting && o2n_pack_is_raw(a))) {
+                *got += 1ull << g_o2n_commit.shift;
+            }
+        }
+        o2n_pack_store_fill();
+    }
+    for (uint32_t i = 0; i < nt; i++) {
+        if (paused[i]) {
+            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
+        }
+    }
+    o2n_pack_pause_end();
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    o2n_pause_unlock();
+    if (batch) {
+        o2n_pack_batch_end();
+    }
+    __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
+    if (ns > g_stat.pause_ns_max) {
+        g_stat.pause_ns_max = ns;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!done[i]) {
+            o2n_pack_cancel(g_pack_cand[i].addr);
+        }
+    }
+    return ok || section;
+}
+
+#define PACK_OWN_BELOW (1024ull << 20)
+
+/* What stays in memory, and why (EVT170): after EVT169's warp, with 0 MiB free,
+   the log said how much was packed but not what the rest was. While little is
+   free, after a stage (its spans are fresh), every CENSUS_EVERY_NS. Counts only:
+   nothing is read but the runtime's tables and QueryMemory. Under g_busy. */
+#define CENSUS_BELOW (256ull << 20)
+#define CENSUS_EVERY_NS (20000ull * 1000000ull)
+static u64 g_census_last;
+
+static void census_line(const char *what, const uint32_t *why, uint32_t pools, uint32_t other)
+{
+    O2N_INFO_LONG("memory census: %s, MiB in memory: %u in NVN pools; not packed: %u not read yet, "
+                  "%u warm, %u came back (later again), %u came back five times, %u inside a "
+                  "preemption-free section, %u do not compress, %u for another reason; %u no "
+                  "plain chunk",
+                  what, pools / 16, why[O2N_PACK_WHY_NEW] / 16, why[O2N_PACK_WHY_WARM] / 16,
+                  why[O2N_PACK_WHY_BACKOFF] / 16, why[O2N_PACK_WHY_GIVEN_UP] / 16,
+                  why[O2N_PACK_WHY_SECTION] / 16, why[O2N_PACK_WHY_REJECTED] / 16,
+                  why[O2N_PACK_WHY_OTHER] / 16, other / 16);
+}
+
+static void census(uint64_t total, bool own)
+{
+    const u64 t0 = armGetSystemTick();
+    if ((g_census_last && armTicksToNs(t0 - g_census_last) < CENSUS_EVERY_NS) ||
+        free_bytes() >= CENSUS_BELOW) {
+        return;
+    }
+    g_census_last = t0;
+    const O2nCommit *c = &g_o2n_commit;
+    uint32_t why[O2N_PACK_WHY_N] = {0}, pools = 0, other = 0;
+    for (uint64_t i = 0; i < total; i++) {
+        const uint64_t a = c->base + (i << c->shift);
+        if (!o2n_commit_mapped(c, a)) {
+            continue;
+        }
+        if (skipped(a)) {
+            pools++;
+        } else if (o2n_commit_has_holes(c, a)) {
+            other++;
+        } else {
+            why[o2n_pack_why(a)]++;
+        }
+    }
+    census_line("lazy heap", why, pools, other);
+    if (!own) {
+        return;
+    }
+    memset(why, 0, sizeof(why));
+    pools = other = 0;
+    for (uint64_t at = g_own_lo; at < g_own_hi;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+            break;
+        }
+        const uint64_t end = mi.addr + mi.size < g_own_hi ? mi.addr + mi.size : g_own_hi;
+        if (mi.type == 0x05) {
+            const bool plain = mi.perm == Perm_Rw && mi.attr == 0;
+            for (uint64_t a = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1); a + OWN_CHUNK <= end;
+                 a += OWN_CHUNK) {
+                if (in_spans(a, OWN_CHUNK)) {
+                    pools++;
+                } else if (!plain) {
+                    other++;
+                } else {
+                    why[o2n_pack_why(a)]++;
+                }
+            }
+        }
+        at = end;
+    }
+    census_line("the game's own memory", why, pools, other);
+    O2N_INFO("memory census: %lu MiB free; counted in %lu us", (unsigned long)(free_bytes() >> 20),
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000ull));
+}
+
+static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *stopped)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    uint64_t total = c->limit >> c->shift, scanned = 0, got = 0;
+    uint32_t ready = 0, pauses = 0;
+    if (want > PACK_MAX_PASS) {
+        want = PACK_MAX_PASS;
+    }
+    g_pack_read = 0;
+    g_pack_full = false;
+    o2n_pack_store_fill();
+    /* What packing leaves out: the pools (but shader code pools without a
+       GPU block), lazy and own. Own chunks only with the pools' spans known
+       (not too many pools). */
+    memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+    o2n_nvn_pool_spans_pack(skip_range, NULL);
+    g_spans_for_pack = true;
+    /* The game's own memory only below PACK_OWN_BELOW free (run 49 test:
+       with both packed from 2 GiB free the game's logic froze in the menu;
+       run 44, own memory only below 1 GiB, did not). */
+    bool own_stage = g_pack_own && free_bytes() < PACK_OWN_BELOW && own_spans();
+    g_spans_for_pack = false;
+    /* memory_pack = own: no lazy turns, and no stage without own memory. */
+    bool lazy_stage = o2n_pack_lazy_on();
+    if (!lazy_stage && !own_stage) {
+        return 0;
+    }
+    /* Reading and compressing at a low priority on any application core
+       (prescan_low), or in a hurry off core 0; the pauses at the
+       supervisor's priority and core. */
+    s32 prio = -1, ideal = 0;
+    u64 mask = 0;
+    bool have_prio = R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE));
+    bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &mask, CUR_THREAD_HANDLE));
+    const u32 read_prio = low_prio ? RECLAIM_SCAN_PRIORITY : RECLAIM_HURRY_PRIORITY;
+    const s32 read_core = low_prio ? -3 : RECLAIM_HURRY_CORE; /* -3: the ideal core stays */
+    const u32 read_cores = low_prio ? RECLAIM_SCAN_CORES : RECLAIM_HURRY_CORES;
+    u64 t0 = armGetSystemTick();
+    while (got < want && scanned < total && !g_pack_full &&
+           resource_left() > RECLAIM_RESOURCE_SPARE &&
+           armTicksToNs(armGetSystemTick() - t0) < PACK_STAGE_NS &&
+           !(g_pack_yields && __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE))) {
+        bool prio_set = have_prio &&
+                        R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, read_prio));
+        bool core_set = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE,
+                                                                      read_core, read_cores));
+        bool own = own_stage && (!lazy_stage || (g_pack_turn++ & 1));
+        const uint64_t prep_ns = low_prio && prio_set ? PACK_PREP_LOW_NS : PACK_PREP_NS;
+        uint32_t n = own ? pack_pick_own(&scanned, total, prep_ns)
+                         : pack_pick(&scanned, total, prep_ns);
+        if (core_set) {
+            svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal, (u32)mask);
+        }
+        if (prio_set) {
+            svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
+        }
+        if (!n) {
+            svcSleepThread((s64)gap_ns); /* nothing found: the game runs all the same */
+            continue;
+        }
+        ready += n;
+        pauses++;
+        if (!pack_batch(n, &got)) {
+            *stopped = true;
+            break;
+        }
+        svcSleepThread(gap_ns);
+    }
+    o2n_pack_log_stage(armTicksToNs(armGetSystemTick() - t0), scanned, g_pack_read, ready, got,
+                       pauses, g_pack_full);
+    census(total, own_stage);
+    g_pack_last_got = got;
+    g_pack_paid = got >= PACK_WORTH || got >= want;
+    g_pack_stage_end = armGetSystemTick();
+    return got;
+}
+
+/* Whether the next stage reads in a hurry (PACK_HURRY). */
+static bool pack_hurry(uint64_t left)
+{
+    return left < PACK_HURRY && g_pack_last_got >= PACK_WORTH;
+}
+
 /* A background pass's work while the game runs: at a low priority on any
    application core, then the thread's priority and cores as they were. */
 typedef struct {
@@ -937,6 +1510,26 @@ typedef struct {
    once the run watchdog gave it its own priority back (boot.c) because it
    got no CPU there: later passes keep its priority. */
 volatile uint32_t g_o2n_reclaim_low;
+
+int o2n_reclaim_read_up(void)
+{
+    s32 was;
+    if (R_FAILED(svcGetThreadPriority(&was, CUR_THREAD_HANDLE)) ||
+        was <= RECLAIM_HURRY_PRIORITY ||
+        R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_READ_PRIORITY))) {
+        return -1;
+    }
+    return was;
+}
+
+void o2n_reclaim_read_down(int was)
+{
+    /* Not lowered again once the run watchdog gave the supervisor its
+       priority back meanwhile (2 stays). */
+    if (was >= 0 && __atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) != 2) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)was);
+    }
+}
 
 static void lower(LowPrio *l, u32 prio, s32 core)
 {
@@ -1298,7 +1891,9 @@ static void zram_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t 
 }
 
 /* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
+   memory): the reused runs of the kept data may go too, last. service: the
+   graphics service's pass (o2n_reclaim_now), else the supervisor's. who: the
+   pass, for the log line of a slow urgent one. */
 /* An urgent pass that took this long gets a line with its parts (log
    only). */
 #define PASS_SLOW_MS 20u
@@ -1317,13 +1912,25 @@ typedef enum {
     PASS_WHOLE,
 } PassEnd;
 
-static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2nOomPass *oom,
-                     const char *who, PassEnd *end)
+static uint64_t pass(uint64_t want, bool background, bool light, bool failed, bool service,
+                     O2nOomPass *oom, const char *who, PassEnd *end)
 {
     *end = PASS_NOT_RUN;
-    if (!g_ready || !g_o2n_commit.enabled || !want ||
-        __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+    if (!g_ready || !g_o2n_commit.enabled || !want) {
         return 0;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        /* The supervisor is in a pass or a stage. Up to EVT162 a service pass
+           that came then was lost, its packing with it, though it had used
+           its turn (RECLAIM_NOW_EVERY_NS). */
+        if (service && o2n_pack_on()) {
+            pack_ask(want);
+            g_pack_asks_busy++;
+        }
+        return 0;
+    }
+    if (service) {
+        g_service_ran = true;
     }
     const uint64_t refused0 = g_stat.refused, blind0 = o2n_zram_blind();
     const uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
@@ -1398,6 +2005,27 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
     if (background && look) {
         g_scan_gave = got_zero - got_first;
     }
+    /* Then packing: unused chunks kept compressed (o2n/pack.h). Never with
+       RAM compression (o2n_memory_packer: one of the two at most). */
+    if (!stopped && got < want && o2n_pack_on()) {
+        g_o2n_reclaim_step = "packing";
+        if (service) {
+            pack_ask(want - got); /* the supervisor packs it */
+        } else if (!failed && quiet_now(&g_pack_quiet_until)) {
+            g_pack_skips++;
+        } else {
+            uint64_t asked = want - got;
+            uint64_t packed = pack_stage(asked, gap_ns, !failed && !pack_hurry(free_bytes()),
+                                         &stopped);
+            got += packed;
+            g_stat.pack_bytes += packed;
+            if (!stopped) {
+                quiet_after(&g_pack_quiet_until, &g_pack_quiets, packed, asked, "a packing stage");
+            }
+        }
+    }
+    const u64 p_pack = armGetSystemTick();
+    const uint64_t got_pack = got;
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (a thread waiting, a failed map, the
        runtime's own map, or a background pass under O2N_RPACE_LOW). A game
@@ -1469,19 +2097,772 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
         O2N_INFO_LONG("memory reclaim: an urgent pass %s took %lu ms: first RAM compression %lu ms "
                       "(%lu KiB), scan %lu ms (%lu chunks, %lu "
                       "memory queries, %u runs of zero pages), zero pages %lu ms (%lu MiB), "
-                      "finalized pools' data %lu ms (%lu MiB), RAM compression %lu ms (%lu MiB)%s",
+                      "LZ4 packing %lu ms (%lu MiB), finalized pools' data %lu ms (%lu MiB), RAM "
+                      "compression %lu ms (%lu MiB)%s",
                       who, (unsigned long)ms_between(p0, p_end),
                       (unsigned long)ms_between(p0, p_first), (unsigned long)(got_first >> 10),
                       (unsigned long)ms_between(p_first, p_scan), (unsigned long)chunks,
                       (unsigned long)queries, nruns, (unsigned long)ms_between(p_scan, p_zero),
                       (unsigned long)((got_zero - got_first) >> 20),
-                      (unsigned long)ms_between(p_zero, p_keep),
-                      (unsigned long)((got_keep - got_zero) >> 20),
+                      (unsigned long)ms_between(p_zero, p_pack),
+                      (unsigned long)((got_pack - got_zero) >> 20),
+                      (unsigned long)ms_between(p_pack, p_keep),
+                      (unsigned long)((got_keep - got_pack) >> 20),
                       (unsigned long)ms_between(p_keep, p_end),
                       (unsigned long)((got - got_keep) >> 20),
                       stopped ? "; stopped early" : "");
     }
     return got;
+}
+
+/* Packing ahead of need: below PACK_EARLY free, a packing-only stage every
+   PACK_EARLY_EVERY_NS, in the background, so the cold chunks are packed
+   before a burst of maps (run 32: 840 MiB free for half a minute, then
+   900 MiB mapped in a few seconds, faster than passes could find it).
+   Runs 45 to 50 packed from 2 GiB free, every second: the menu froze in
+   ways that changed with what got packed (lazy and own memory alike), so
+   packing stays an emergency brake near the limit, as in run 44, the last
+   that reached the scene stable. The log of one such run counted 860694
+   pinned threads let go in ten seconds: a chunk touched inside a
+   preemption-free section of the SDK, whose fault came back for good. Since
+   EVT167 such a touch is served (o2n_pack_section_fault, pack.c). */
+#define PACK_EARLY (1024ull << 20)
+#define PACK_EARLY_EVERY_NS (2000ull * 1000000ull)
+static u64 g_pack_early_last;
+
+static void pack_early(uint64_t left)
+{
+    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() || left >= PACK_EARLY) {
+        return;
+    }
+    u64 now = armGetSystemTick();
+    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
+        return;
+    }
+    if (quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    g_pack_early_last = now;
+    bool stopped = false;
+    uint64_t got = pack_stage(PACK_MAX_PASS, RECLAIM_BG_GAP_NS, true, &stopped);
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    if (!stopped) {
+        quiet_after(&g_pack_quiet_until, &g_pack_quiets, got, PACK_MAX_PASS,
+                    "a packing stage ahead of need");
+    }
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* Steady packing (memory_pack_steady, EVT167). Below 512 MiB free a stage came
+   with each pass, every 2 s, and packed 8 to 9 MiB in its 300 ms: not for
+   want of cold chunks (EVT166: all 129 chunks a stage read were ready), but
+   of time. One of EVT166's runs stood still for minutes and still had 500 MiB
+   of the game's own memory unpacked when the next scene came; that scene
+   needed some 250 to 300 MiB, 158 were free, and the map failed. So while the
+   stages pay (PACK_WORTH), the next one starts PACK_STEADY_REST_NS after the
+   last one's end: at the low priority, with the 25 ms gap of a background
+   pass, so a frame sees one pause of some 2.5 ms at most. A stage that finds
+   little leaves the rest to the passes, until one of theirs pays again. It
+   ends early when a map fails: the pass for that must not wait for it. */
+#define PACK_STEADY_REST_NS (500ull * 1000000ull)
+static uint64_t g_steady_stages, g_steady_bytes, g_steady_ns;
+
+static void pack_steady(uint64_t left)
+{
+    if (left >= g_steady_below || !g_pack_paid || !g_ready || !g_o2n_commit.enabled ||
+        !o2n_pack_on() || quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
+    u64 now = armGetSystemTick();
+    if (armTicksToNs(now - g_pack_stage_end) < PACK_STEADY_REST_NS) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    g_pack_early_last = now; /* a packing stage too: pack_early waits from here */
+    bool stopped = false;
+    g_pack_yields = true;
+    uint64_t got = pack_stage(PACK_MAX_PASS, RECLAIM_BG_GAP_NS, !pack_hurry(left), &stopped);
+    g_pack_yields = false;
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    g_steady_stages++;
+    g_steady_bytes += got;
+    g_steady_ns += armTicksToNs(armGetSystemTick() - now);
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* The memory bursts of a run (a scene that loads): when the free memory
+   falls by BURST_DROP within BURST_WINDOW samples (2 s), a line says what took
+   it, and one more, once it made no new low for BURST_CALM_NS, how far it went
+   and what the scene needed in all. The next run's log so shows what packing
+   had won before each, and what was still missing. */
+#define BURST_DROP (128ull << 20)
+#define BURST_WINDOW 20u
+#define BURST_SAMPLE_NS (100ull * 1000000ull)
+#define BURST_CALM_NS (5000ull * 1000000ull)
+typedef struct {
+    u64 at;
+    uint64_t left, own, out, lazy, lazy_packed, own_packed, store;
+    uint32_t frame;
+} MemNow;
+static MemNow g_mem_ring[BURST_WINDOW];
+static uint32_t g_mem_n;
+static bool g_burst;
+static MemNow g_burst_from, g_burst_low;
+static uint32_t g_bursts;
+
+static int64_t mib_from(uint64_t now, uint64_t then)
+{
+    return ((int64_t)now - (int64_t)then) / (1 << 20);
+}
+
+static void burst_tick(u64 now, uint64_t left, uint32_t frame)
+{
+    const MemNow *last = &g_mem_ring[(g_mem_n + BURST_WINDOW - 1) % BURST_WINDOW];
+    if (g_mem_n && armTicksToNs(now - last->at) < BURST_SAMPLE_NS) {
+        return;
+    }
+    MemNow m = {now, left, __atomic_load_n(&g_o2n_gate_phys.mapped, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED), o2n_commit_bytes(&g_o2n_commit),
+                0, 0, 0, frame};
+    o2n_pack_bytes(&m.lazy_packed, &m.own_packed, &m.store);
+    const MemNow *top = NULL;
+    for (uint32_t i = 0; i < BURST_WINDOW && i < g_mem_n; i++) {
+        const MemNow *s = &g_mem_ring[i];
+        if (armTicksToNs(now - s->at) <= BURST_WINDOW * BURST_SAMPLE_NS &&
+            (!top || s->left > top->left)) {
+            top = s;
+        }
+    }
+    if (!g_burst && top && top->left >= left + BURST_DROP) {
+        g_burst = true;
+        g_bursts++;
+        g_burst_from = *top;
+        g_burst_low = m;
+        const uint64_t packed = top->lazy_packed + top->own_packed;
+        O2N_INFO_LONG("memory burst %u: %lu MiB free fell to %lu in %lu ms (present %u); the game "
+                      "mapped %ld MiB itself and lazy memory grew by %ld MiB; packed before it: "
+                      "%lu MiB (%lu lazy, %lu own) in %lu MiB of store, %ld MiB won",
+                      g_bursts, (unsigned long)(top->left >> 20), (unsigned long)(left >> 20),
+                      (unsigned long)(armTicksToNs(now - top->at) / 1000000ull), frame,
+                      (long)mib_from(m.own, top->own), (long)mib_from(m.lazy, top->lazy),
+                      (unsigned long)(packed >> 20), (unsigned long)(top->lazy_packed >> 20),
+                      (unsigned long)(top->own_packed >> 20), (unsigned long)(top->store >> 20),
+                      (long)mib_from(packed, top->store));
+    } else if (g_burst) {
+        if (left < g_burst_low.left) {
+            g_burst_low = m;
+        }
+        if (armTicksToNs(now - g_burst_low.at) >= BURST_CALM_NS) {
+            const MemNow *f = &g_burst_from, *l = &g_burst_low;
+            g_burst = false;
+            O2N_INFO_LONG("memory burst %u over: least free %lu MiB after %lu ms (present %u); by "
+                          "then the game had mapped %ld MiB more itself (%ld MiB of it given back "
+                          "as zeros or packed), lazy memory had grown by %ld MiB and the store by "
+                          "%ld MiB; packed %ld MiB more meanwhile; now %lu MiB free, %lu MiB packed",
+                          g_bursts, (unsigned long)(l->left >> 20),
+                          (unsigned long)(armTicksToNs(l->at - f->at) / 1000000ull), l->frame,
+                          (long)mib_from(l->own, f->own), (long)mib_from(l->out, f->out),
+                          (long)mib_from(l->lazy, f->lazy), (long)mib_from(l->store, f->store),
+                          (long)mib_from(l->lazy_packed + l->own_packed,
+                                         f->lazy_packed + f->own_packed),
+                          (unsigned long)(left >> 20),
+                          (unsigned long)((m.lazy_packed + m.own_packed) >> 20));
+        }
+    }
+    g_mem_ring[g_mem_n % BURST_WINDOW] = m;
+    g_mem_n = g_mem_n + 1 < 2 * BURST_WINDOW ? g_mem_n + 1 : BURST_WINDOW + (g_mem_n + 1) % BURST_WINDOW;
+}
+
+/* memory_pack_burst = auto (o2n/packpolicy.h has the rules and why): what
+   packing cost in each POLICY_WINDOW_NS, and a line for it. The counts are
+   taken in every mode, so runs with on, urgent or off show the same line;
+   only auto acts on them. */
+#define POLICY_WINDOW_NS (10000ull * 1000000ull)
+static O2nPackPolicy g_policy;
+static u64 g_oom_at; /* the last failed map, 0 none yet */
+static uint32_t g_steady_cold = O2N_PACK_COLD_SECONDS;
+static struct {
+    u64 at;
+    uint64_t packs, young, card_reads, card_ticks; /* totals at the window's start */
+    uint64_t restores, card_backs, card_young, young_s, runs, hits, warm;
+} g_pol_from;
+/* This window's burst ticks: for a failed map, a fast fall, low free memory
+   alone (all of on), gentle ones, those held back for a thrash, and those
+   left out under urgent; the gentle ones' bytes. */
+static struct {
+    uint64_t oom, fall, low, gentle, held, skipped, gentle_bytes;
+} g_pol_win;
+static uint64_t g_pol_windows;
+
+static bool oom_recent(u64 now)
+{
+    return g_oom_at && armTicksToNs(now - g_oom_at) < O2N_PACK_OOM_RECENT_S * 1000000000ull;
+}
+
+static const char *burst_mode_name(uint32_t m)
+{
+    return m == O2N_PACK_BURST_AUTO     ? "auto"
+           : m == O2N_PACK_BURST_URGENT ? "urgent"
+           : m == O2N_PACK_BURST_ON     ? "on"
+                                        : "off";
+}
+
+/* A count since the window began; 0 if the counts were reset meanwhile (the
+   boot's pack self-test ends that way). */
+static uint64_t since(uint64_t now, uint64_t from)
+{
+    return now >= from ? now - from : 0;
+}
+
+static void churn_from(const O2nPackFrameTotals *t)
+{
+    g_pol_from.restores = t->restores;
+    g_pol_from.card_backs = t->card_backs;
+    g_pol_from.card_young = t->card_young_backs;
+    g_pol_from.young_s = t->young_packed_s;
+    g_pol_from.runs = t->card_runs;
+    g_pol_from.hits = t->card_hits;
+    g_pol_from.warm = t->warm_packs;
+}
+
+/* The burst's hot guard (o2n/packpolicy.h) and the restores of each policy
+   window by how long their chunks had been packed (from the totals at the
+   window's start). */
+static O2nHotGuard g_guard;
+static O2nPackGapTotals g_gap_from;
+static O2nHotGuard g_guard_from;
+
+static void gap_buckets(char *out, size_t size, const uint64_t *now, const uint64_t *from)
+{
+    size_t at = 0;
+    out[0] = 0;
+    for (uint32_t i = 0; i < O2N_PACK_GAP_BUCKETS && at < size; i++) {
+        int k = snprintf(out + at, size - at, i ? "/%lu" : "%lu",
+                         (unsigned long)since(now[i], from[i]));
+        if (k < 0) {
+            break;
+        }
+        at += (size_t)k;
+    }
+}
+
+static void gap_log(void)
+{
+    O2nPackGapTotals t;
+    o2n_pack_gap_totals(&t);
+    char all[96], card[96], own[96], first[96];
+    gap_buckets(all, sizeof(all), t.gap, g_gap_from.gap);
+    gap_buckets(card, sizeof(card), t.card, g_gap_from.card);
+    gap_buckets(own, sizeof(own), t.own, g_gap_from.own);
+    gap_buckets(first, sizeof(first), t.first, g_gap_from.first);
+    O2N_INFO_LONG("memory pack gaps: chunks back after 0/1/2-3/4-7/8-15/16-29/30-59/60+ s packed: "
+                  "%s; of them from the card %s, of the game's own memory %s, first returns %s; "
+                  "%lu hot (back within %u s); hot guard: bursts left hot chunks %lu times, %lu "
+                  "guarded stages, off %lu times (%lu stages while off)",
+                  all, card, own, first,
+                  (unsigned long)since(t.hot_backs, g_gap_from.hot_backs), O2N_PACK_HOT_GAP_S,
+                  (unsigned long)since(t.guard_held, g_gap_from.guard_held),
+                  (unsigned long)since(g_guard.stages, g_guard_from.stages),
+                  (unsigned long)since(g_guard.offs, g_guard_from.offs),
+                  (unsigned long)since(g_guard.open_stages, g_guard_from.open_stages));
+    g_gap_from = t;
+    g_guard_from = g_guard;
+}
+
+/* The re-pack and restore churn of one policy window (EVT219's fights in
+   Hyrule Field: 60 to 95% of what was packed came back within 30 s, from the
+   card), and the working set out of memory it says (o2n_pack_cycling_bytes):
+   about how much more memory would have kept it. */
+static void churn_log(const O2nPackFrameTotals *t, uint64_t packs, uint64_t young,
+                      uint64_t window_ns)
+{
+    const uint64_t back = since(t->restores, g_pol_from.restores);
+    if (!packs && !back) {
+        return;
+    }
+    const uint64_t ms = window_ns / 1000000ull ? window_ns / 1000000ull : 1;
+    const uint64_t young_s = since(t->young_packed_s, g_pol_from.young_s);
+    const uint64_t cycling = o2n_pack_cycling_bytes(young, young_s, window_ns);
+    O2N_INFO_LONG("memory pack churn: %lu chunks packed (%lu KiB/s) and %lu back (%lu KiB/s) in "
+             "%lu ms; %lu back within %u s of their packing, packed %lu.%lu s on average: some "
+             "%lu MiB of the working set out of memory at any time; %lu back from the card "
+             "(%lu of them young), %lu runs of pages read whole, %lu chunks from those with no "
+             "read; %lu packed warm; %lu MiB free",
+             (unsigned long)packs, (unsigned long)(packs * 64000ull / ms), (unsigned long)back,
+             (unsigned long)(back * 64000ull / ms), (unsigned long)ms, (unsigned long)young,
+             O2N_PACK_YOUNG_S, (unsigned long)(young ? (2 * young_s + young) / (2 * young) : 0),
+             (unsigned long)(young ? (2 * young_s + young) * 5 / young % 10 : 0),
+             (unsigned long)(cycling >> 20),
+             (unsigned long)since(t->card_backs, g_pol_from.card_backs),
+             (unsigned long)since(t->card_young_backs, g_pol_from.card_young),
+             (unsigned long)since(t->card_runs, g_pol_from.runs),
+             (unsigned long)since(t->card_hits, g_pol_from.hits),
+             (unsigned long)since(t->warm_packs, g_pol_from.warm),
+             (unsigned long)(free_bytes() >> 20));
+    gap_log();
+}
+
+static void policy_tick(u64 now, bool oom)
+{
+    if (oom) {
+        g_oom_at = now;
+    }
+    if (!g_pol_from.at) {
+        O2nPackFrameTotals t;
+        o2n_pack_frame_totals(&t);
+        g_pol_from.at = now;
+        g_pol_from.packs = t.packs;
+        g_pol_from.young = t.young_backs;
+        g_pol_from.card_reads = t.card_reads;
+        g_pol_from.card_ticks = t.card_read_ticks;
+        churn_from(&t);
+        return;
+    }
+    const uint64_t window_ns = armTicksToNs(now - g_pol_from.at);
+    if (window_ns < POLICY_WINDOW_NS) {
+        return;
+    }
+    O2nPackFrameTotals t;
+    o2n_pack_frame_totals(&t);
+    const O2nChurnSample smp = {
+        .packs = since(t.packs, g_pol_from.packs),
+        .young = since(t.young_backs, g_pol_from.young),
+        .card_ns = armTicksToNs(since(t.card_read_ticks, g_pol_from.card_ticks)),
+        .window_ns = window_ns,
+    };
+    const uint64_t reads = since(t.card_reads, g_pol_from.card_reads);
+    churn_log(&t, smp.packs, smp.young, window_ns);
+    churn_from(&t);
+    g_pol_from.at = now;
+    g_pol_from.packs = t.packs;
+    g_pol_from.young = t.young_backs;
+    g_pol_from.card_reads = t.card_reads;
+    g_pol_from.card_ticks = t.card_read_ticks;
+    const bool was = g_policy.thrash;
+    o2n_pack_policy_window(&g_policy, &smp);
+    g_pol_windows++;
+    const uint32_t cold = o2n_pack_calm_cold(g_burst_pack, &g_policy, O2N_PACK_COLD_SECONDS);
+    if (cold != g_steady_cold) {
+        g_steady_cold = cold;
+        o2n_pack_set_steady_cold(cold);
+    }
+    const uint64_t ticks = g_pol_win.oom + g_pol_win.fall + g_pol_win.low + g_pol_win.gentle +
+                           g_pol_win.held + g_pol_win.skipped;
+    if (smp.packs || smp.young || reads || ticks || was != g_policy.thrash) {
+        O2N_INFO_LONG("memory packing policy: %s, %s%s; churn %u%% (%lu chunks came back within %u s "
+                 "of their packing, %lu packed, in this %lu ms; weighted %lu of %lu), card reads "
+                 "%lu in %lu ms (%u%%); burst ticks %lu for failed maps, %lu for fast falls, %lu full and %lu gentle "
+                 "(%lu MiB) for less than %lu MiB free, %lu held back, %lu left out; cold after "
+                 "%u s outside bursts; %u thrashes so far%s",
+                 burst_mode_name(g_burst_pack), g_policy.thrash ? "thrash" : "calm",
+                 was == g_policy.thrash ? "" : (g_policy.thrash ? " (began)" : " (over)"),
+                 g_policy.churn_pct, (unsigned long)smp.young, O2N_PACK_YOUNG_S,
+                 (unsigned long)smp.packs, (unsigned long)(window_ns / 1000000ull),
+                 (unsigned long)g_policy.young, (unsigned long)g_policy.packs,
+                 (unsigned long)reads, (unsigned long)(smp.card_ns / 1000000ull),
+                 g_policy.card_pct, (unsigned long)g_pol_win.oom, (unsigned long)g_pol_win.fall,
+                 (unsigned long)g_pol_win.low, (unsigned long)g_pol_win.gentle,
+                 (unsigned long)(g_pol_win.gentle_bytes >> 20), (unsigned long)(PACK_HURRY >> 20),
+                 (unsigned long)g_pol_win.held, (unsigned long)g_pol_win.skipped, g_steady_cold,
+                 g_policy.thrashes, oom_recent(now) ? "; a map failed in the last minute" : "");
+    }
+    g_pol_win = (__typeof__(g_pol_win)){0};
+}
+
+/* The store's copy on the SD card (memory_pack_card, o2n/packcard.h). Before
+   EVT167's warp the store took 376 MiB, 98% full, for 959 MiB packed: once its
+   pages are on the card too, that memory is had back in milliseconds.
+   With enough free, one run of pages is written at a time, and then the card
+   rests CARD_REST times as long as the write took: the game reads its own
+   files from it. Below RECLAIM_BELOW two runs, and a rest as long as they
+   took: this runs every 100 ms or so, and EVT167's warp came 185 s after its
+   save had loaded, with 376 MiB of store. Below O2N_CARD_DROP_BELOW (or after a
+   failed map) pages that are on the card are unmapped, up to O2N_CARD_DROP_TO; if
+   there are too few of them, more are written at once, for CARD_SHORT_NS a
+   tick. With memory_pack_card_below the card is left alone in play while that
+   much is free (o2n/cardwhen.h has the limits, and why). */
+#define CARD_DROP_OOM (64ull << 20)
+#define CARD_SHORT_WRITES 16u
+#define CARD_SHORT_NS (200ull * 1000000ull) /* and none starts after this */
+#define CARD_REST 3u
+#define CARD_REST_SHORT 1u /* below RECLAIM_BELOW free */
+#define CARD_IDLE_NS (1000ull * 1000000ull) /* nothing to write: looked again after this */
+static u64 g_card_next;
+static uint64_t g_card_drops;
+static uint64_t g_card_below; /* memory_pack_card_below, bytes; 0: none */
+static uint64_t g_card_rests, g_card_shorts; /* ticks, with that limit */
+
+void o2n_reclaim_set_card_below(uint32_t mib)
+{
+    g_card_below = (uint64_t)mib << 20;
+}
+
+static uint64_t card_tick(bool oom, uint64_t left)
+{
+    if (!o2n_pack_card_on()) {
+        return 0;
+    }
+    const u64 t0 = armGetSystemTick();
+    const bool fast = o2n_pack_card_fast(g_burst_pack, g_burst, left < PACK_HURRY, oom_recent(t0));
+    uint64_t to;
+    const O2nCardDo what = o2n_card_when(left, g_card_below, oom, fast, &to);
+    o2n_pack_card_hurry(oom || fast);
+    o2n_pack_card_rest(what == O2N_CARD_REST);
+    /* A thread that waits for memory waits for these writes: no room for reads
+       between their pieces then (o2n/cardq.h). */
+    o2n_packcard_urgent(oom || __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) != 0);
+    if (what == O2N_CARD_REST) {
+        g_card_rests++;
+        return 0;
+    }
+    g_card_shorts += g_card_below && what == O2N_CARD_SHORT;
+    if (what == O2N_CARD_AHEAD) {
+        if (g_card_next && (int64_t)(t0 - g_card_next) < 0) {
+            return 0;
+        }
+        const bool wrote = o2n_pack_card_write(false) != 0;
+        if (wrote && left < RECLAIM_BELOW) {
+            (void)o2n_pack_card_write(false);
+        }
+        const u64 t1 = armGetSystemTick();
+        g_card_next = t1 + (wrote ? (t1 - t0) * (left < RECLAIM_BELOW ? CARD_REST_SHORT : CARD_REST)
+                                  : armNsToTicks(CARD_IDLE_NS));
+        return 0;
+    }
+    uint64_t want = left < to ? to - left : 0;
+    want = oom && want < CARD_DROP_OOM ? CARD_DROP_OOM : want;
+    uint64_t got = o2n_pack_card_drop(want), wrote = 0;
+    for (uint32_t i = 0; i < CARD_SHORT_WRITES && got < want &&
+                         armTicksToNs(armGetSystemTick() - t0) < CARD_SHORT_NS;
+         i++) {
+        const uint64_t n = o2n_pack_card_write(true);
+        if (!n) {
+            break;
+        }
+        wrote += n;
+        got += o2n_pack_card_drop(want - got);
+    }
+    if (got && (++g_card_drops <= 24 || !(g_card_drops & (g_card_drops - 1)))) {
+        O2N_INFO("memory pack card: %lu MiB free%s: %lu KiB of the store given back in %lu ms (its "
+                 "bytes are on the card), %lu KiB of them written just now; %lu MiB free now",
+                 (unsigned long)(left >> 20), oom ? " and a map failed" : "",
+                 (unsigned long)(got >> 10),
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull),
+                 (unsigned long)(wrote >> 10), (unsigned long)(free_bytes() >> 20));
+    }
+    return got;
+}
+
+/* Packing in a burst (memory_pack_burst, EVT168). When EVT167's warp began, the
+   old scene's chunks had been in use until then, so a stage read them for the
+   first time, or found them changed since, and left them for five seconds
+   more; chunks that had come back once were left out for 30 s or longer; and a
+   stage that packed little was followed by a rest of 2 s. Two of them are in
+   the log: 1811 chunks read and 5 ready in 303 ms, and 1237 read, 138 ready.
+   So while the free memory falls fast (burst_tick), or is nearly gone, stages
+   follow each other at the priority of PACK_HURRY, two a tick: first over the
+   chunks read before, which need only be read again to be packed, passing
+   over all others, then over the rest; a chunk is cold after 1 to 2 s, and one
+   that came back may go again. Once a round of four stages found less than
+   PACK_WORTH it rests PACK_BURST_REST_NS, for the ages to pass. */
+#define PACK_BURST_BELOW (256ull << 20)
+#define PACK_BURST_TO (384ull << 20)
+#define PACK_BURST_REST_NS (1000ull * 1000000ull)
+#define PACK_BURST_STAGES 2u /* a tick */
+#define PACK_BURST_ROUND 4u
+static u64 g_burst_rest;
+static uint32_t g_burst_phase;
+static uint64_t g_burst_round, g_burst_stages, g_burst_bytes, g_burst_seen_bytes, g_burst_ns;
+
+/* Burst ticks that ran, by what started them: a map that found no memory, the
+   free memory falling fast (burst_tick), or only less than PACK_HURRY free;
+   and those the last would have started under memory_pack_burst = urgent. */
+static uint64_t g_burst_why_oom, g_burst_why_fall, g_burst_why_low, g_burst_low_skipped;
+
+/* memory_pack_burst = urgent: no burst for being under PACK_HURRY alone. EVT210
+   with gpu_map_quick sat at 101 MiB free at the median, so bursts (at the
+   hurry priority, above every game thread, with chunks cold after 1 to 2 s)
+   ran in plain play: 204 stages, 46 s, and 24305 of 42888 chunks packed came
+   back by touch, 9138 of them read back from the card (56.8 s). The steady
+   and the graphics service's passes still pack there with the usual ages; a
+   map that fails or a fast fall (a warp, EVT167) still starts a burst.
+   memory_pack_burst = auto decides that case by what packing cost lately
+   (o2n_pack_burst_plan, o2n/packpolicy.h): a full burst as on, a gentle one
+   (the steady ages and back-offs, up to O2N_PACK_BAND_TO free, at a low
+   priority above O2N_PACK_BAND_HURRY_BELOW), or none while it thrashes. */
+static uint64_t g_burst_gentle, g_burst_gentle_bytes, g_burst_low_held;
+
+static uint64_t pack_burst(bool oom, uint64_t left)
+{
+    const bool low = left < PACK_HURRY;
+    if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || low) || !g_ready ||
+        !g_o2n_commit.enabled || !o2n_pack_on()) {
+        return 0;
+    }
+    const u64 now = armGetSystemTick();
+    const O2nBurstPlan plan =
+        o2n_pack_burst_plan(g_burst_pack, &g_policy, oom, g_burst, low, oom_recent(now));
+    if (plan == O2N_BURST_URGENT_ONLY) {
+        g_burst_low_skipped++;
+        g_pol_win.skipped++;
+        return 0;
+    }
+    if (plan == O2N_BURST_HELD) {
+        g_burst_low_held++;
+        g_pol_win.held++;
+        return 0;
+    }
+    if (plan == O2N_BURST_NO) {
+        return 0;
+    }
+    if (g_burst_rest && (int64_t)(now - g_burst_rest) < 0) {
+        return 0;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    __atomic_store_n(&g_pack_ask, 0, __ATOMIC_RELEASE); /* this is the packing it asked for */
+    g_pack_early_last = now;
+    const bool gentle = plan == O2N_BURST_BAND;
+    if (oom) {
+        g_burst_why_oom++;
+        g_pol_win.oom++;
+    } else if (g_burst) {
+        g_burst_why_fall++;
+        g_pol_win.fall++;
+    } else if (gentle) {
+        g_burst_gentle++;
+        g_pol_win.gentle++;
+    } else {
+        g_burst_why_low++;
+        g_pol_win.low++;
+    }
+    /* A gentle burst keeps the steady ages: o2n_pack_set_burst is left alone. */
+    if (!gentle) {
+        o2n_pack_set_burst(true);
+        g_pack_bursting = true;
+    }
+    uint64_t got = 0;
+    const uint64_t to = gentle ? O2N_PACK_BAND_TO : PACK_BURST_TO;
+    const uint64_t want = left < to ? to - left : 0;
+    const bool low_prio = gentle && !o2n_pack_band_hurry(left);
+    bool stopped = false;
+    /* A gentle stage ends once a map has failed: the next tick bursts for it. */
+    g_pack_yields = gentle;
+    for (uint32_t k = 0; k < PACK_BURST_STAGES && got < want && !stopped &&
+                         !(gentle && __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE));
+         k++) {
+        g_pack_seen_only = g_burst_phase < PACK_BURST_ROUND / 2;
+        /* The hot guard: off for a while once a guarded stage found too
+           little with memory pressed, so bursts take hot chunks as before. */
+        const bool guarded =
+            !gentle && o2n_pack_guard_on(&g_guard, armTicksToNs(armGetSystemTick()));
+        o2n_pack_set_hot_guard(guarded);
+        const uint64_t n = pack_stage(want - got, RECLAIM_GAP_NS, low_prio, &stopped);
+        if (!gentle) {
+            /* Pressed: a map failed, a thread waits for memory, or the free
+               memory falls fast (a scene loads). */
+            o2n_pack_guard_stage(&g_guard, guarded, n,
+                                 oom || g_burst ||
+                                     __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE),
+                                 free_bytes(), armTicksToNs(armGetSystemTick()));
+        }
+        got += n;
+        g_burst_round += n;
+        g_burst_seen_bytes += g_pack_seen_only ? n : 0;
+        g_burst_stages++;
+        if (++g_burst_phase == PACK_BURST_ROUND) {
+            g_burst_phase = 0;
+            g_burst_rest = g_burst_round < PACK_WORTH
+                               ? armGetSystemTick() + armNsToTicks(PACK_BURST_REST_NS)
+                               : 0;
+            g_burst_round = 0;
+        }
+    }
+    g_pack_seen_only = false;
+    g_pack_yields = false;
+    o2n_pack_set_hot_guard(true);
+    if (!gentle) {
+        g_pack_bursting = false;
+        o2n_pack_set_burst(false);
+    } else {
+        g_burst_gentle_bytes += got;
+        g_pol_win.gentle_bytes += got;
+    }
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    g_burst_bytes += got;
+    g_burst_ns += armTicksToNs(armGetSystemTick() - now);
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    return got;
+}
+
+/* What a thread that waits for memory was given (memory_oom_wait): a line when
+   such a time begins and one when no map has failed for OOM_OVER_NS. */
+#define OOM_OVER_NS (2000ull * 1000000ull)
+#define OOM_ENOUGH (4ull << 20) /* with that much given back, no pass for a failed map */
+static struct {
+    u64 from, last;
+    uint64_t waits, card, pack, passes;
+    uint32_t n, frame;
+} g_oom;
+
+static void oom_note(bool oom, uint64_t left, uint32_t frame)
+{
+    const u64 now = armGetSystemTick();
+    const O2nCommit *c = &g_o2n_commit;
+    if (oom) {
+        if (!g_oom.last) {
+            memset(&g_oom, 0, offsetof(__typeof__(g_oom), n));
+            g_oom.from = now;
+            g_oom.waits = __atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED);
+            g_oom.frame = frame;
+            if (++g_oom.n <= 24 || !(g_oom.n & (g_oom.n - 1))) {
+                O2N_INFO("memory: a map found no memory at present %u (%lu MiB free): the thread "
+                         "waits while the runtime gives memory back, %u s at most%s (%u)",
+                         frame, (unsigned long)(left >> 20),
+                         (unsigned)((c->oom_tries ? c->oom_tries : O2N_COMMIT_OOM_TRIES) *
+                                    (O2N_COMMIT_OOM_WAIT_NS / 1000000u) / 1000u),
+                         __atomic_load_n(&c->oom_aside, __ATOMIC_RELAXED)
+                             ? ", outside the exception"
+                             : "",
+                         g_oom.n);
+            }
+        }
+        g_oom.last = now;
+        return;
+    }
+    if (!g_oom.last || armTicksToNs(now - g_oom.last) < OOM_OVER_NS) {
+        return;
+    }
+    if (g_oom.n <= 24 || !(g_oom.n & (g_oom.n - 1))) {
+        O2N_INFO("memory: no map failed any more since %lu ms after that (present %u to %u, %lu "
+                 "tries): given back meanwhile %lu KiB of the store (on the card), %lu KiB by burst "
+                 "packing, %lu KiB by passes; %lu MiB free now",
+                 (unsigned long)(armTicksToNs(g_oom.last - g_oom.from) / 1000000ull), g_oom.frame,
+                 frame,
+                 (unsigned long)(__atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED) - g_oom.waits),
+                 (unsigned long)(g_oom.card >> 10), (unsigned long)(g_oom.pack >> 10),
+                 (unsigned long)(g_oom.passes >> 10), (unsigned long)(left >> 20));
+    }
+    g_oom.last = 0;
+    o2n_oom_over();
+}
+
+/* The packing stage a graphics service pass left (g_pack_ask), on the
+   supervisor, whatever the free memory reads (the GPU's headroom is what
+   was short): at the low priority of the stages ahead of need, or in a hurry
+   below PACK_HURRY. Below PACK_SELF also with nothing asked: a pass of the
+   supervisor's own comes only every 2 s when the last one gave less than
+   RECLAIM_NOW_WORTH. */
+static void pack_asked(void)
+{
+    const uint64_t left = free_bytes();
+    const bool due = g_pack_last_got >= PACK_WORTH ||
+                     armTicksToNs(armGetSystemTick() - g_pack_ask_last) >= RECLAIM_EVERY_NS;
+    const uint64_t self = left < PACK_SELF && due ? 2 * PACK_SELF - left : 0;
+    if ((!self && !__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE)) || !g_ready ||
+        !g_o2n_commit.enabled || !o2n_pack_on()) {
+        return;
+    }
+    u64 now = armGetSystemTick();
+    if (g_pack_ask_last && armTicksToNs(now - g_pack_ask_last) < RECLAIM_NOW_EVERY_NS) {
+        return;
+    }
+    if (quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t ask = __atomic_exchange_n(&g_pack_ask, 0, __ATOMIC_ACQ_REL);
+    ask = ask > self ? ask : self;
+    if (!ask) {
+        __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    g_pack_early_last = now; /* a packing stage too: pack_early waits from here */
+    bool stopped = false;
+    const bool hurry = pack_hurry(left);
+    g_pack_ask_hurried += hurry;
+    uint64_t got = pack_stage(ask, RECLAIM_GAP_NS, !hurry, &stopped);
+    g_pack_ask_last = armGetSystemTick(); /* its end: the game runs between two stages */
+    uint64_t ns = armTicksToNs(g_pack_ask_last - now);
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    g_pack_ask_stages++;
+    g_pack_ask_bytes += got;
+    g_pack_ask_ns += ns;
+    if (!stopped) {
+        quiet_after(&g_pack_quiet_until, &g_pack_quiets, got, ask,
+                    "a packing stage for the graphics service");
+    }
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    if (g_pack_ask_stages <= 4 || !(g_pack_ask_stages & (g_pack_ask_stages - 1))) {
+        O2N_INFO("memory packing: stage %lu for the graphics service's passes, on the supervisor: "
+                 "%lu MiB packed of %lu asked in %lu ms; %lu MiB free",
+                 (unsigned long)g_pack_ask_stages, (unsigned long)(got >> 20),
+                 (unsigned long)(ask >> 20), (unsigned long)(ns / 1000000ull),
+                 (unsigned long)(free_bytes() >> 20));
+    }
+}
+
+/* memory_reserve_mib (o2n/gfx.h o2n_nvn_reserve_*). A thread waits after a
+   map that found no memory (oom: a lazy chunk, a packed chunk coming back, a
+   game map), or less than RESERVE_CRITICAL is free: RESERVE_GIVE of the
+   reserve goes back at once, before the pass (the thread tries again every 5
+   ms for 2 s). It is taken again, from the game's first frame, once
+   RESERVE_TAKE_FLOOR is left free above it (over RECLAIM_BELOW: taking it
+   starts no reclaim pass) and no part went back for RESERVE_CALM_NS. The
+   graphics service's own failed maps (o2n_reclaim_now) take a part before
+   their pass too, and skip the pass when it covers what they want. */
+#define RESERVE_GIVE (16ull << 20)
+#define RESERVE_CRITICAL (32ull << 20)
+#define RESERVE_TAKE_FLOOR (RECLAIM_BELOW + (64ull << 20))
+#define RESERVE_CALM_NS (10000ull * 1000000ull)
+static u64 g_res_gave_at;
+
+/* Gives back up to `want` (at least RESERVE_GIVE) of the reserve: the bytes. */
+static uint64_t reserve_give(uint64_t want)
+{
+    if (!o2n_nvn_reserve_held()) {
+        return 0;
+    }
+    uint64_t got = o2n_nvn_reserve_give(want > RESERVE_GIVE ? want : RESERVE_GIVE);
+    if (got) {
+        __atomic_store_n(&g_res_gave_at, armGetSystemTick(), __ATOMIC_RELAXED);
+    }
+    return got;
+}
+
+static void reserve_tick(bool oom, uint64_t *left, uint32_t frame)
+{
+    if (oom || *left < RESERVE_CRITICAL) {
+        if (reserve_give(RESERVE_GIVE)) {
+            *left = free_bytes();
+        }
+        return;
+    }
+    u64 gave = __atomic_load_n(&g_res_gave_at, __ATOMIC_RELAXED);
+    if (!frame || (gave && armTicksToNs(armGetSystemTick() - gave) < RESERVE_CALM_NS)) {
+        return;
+    }
+    static u64 tried;
+    u64 now = armGetSystemTick();
+    if (tried && armTicksToNs(now - tried) < 1000000000ull) {
+        return; /* at most once a second */
+    }
+    tried = now;
+    if (o2n_nvn_reserve_take(*left, RESERVE_TAKE_FLOOR)) {
+        *left = free_bytes();
+    }
 }
 
 /* A pass for a waiting thread, or none possible, is over: gave back got
@@ -1549,7 +2930,41 @@ static bool tick(void)
     /* A map failed and a game thread waits for memory (o2n/commit.h): a
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
+    burst_tick(t, left, frame);
+    if (!g_o2n_commit.sup_tls) {
+        g_o2n_commit.sup_tls = (uint64_t)(uintptr_t)armGetTls();
+    }
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
+    policy_tick(t, oom);
+    oom_note(oom, left, frame);
+    reserve_tick(oom, &left, frame);
+    /* EVT168: the quick ways first (the card's copy of the store, then a burst
+       of packing). What they gave is a failed map's answer, and the pass over
+       all zero pages is left out then. */
+    {
+        const uint64_t card = card_tick(oom, left);
+        left = card ? free_bytes() : left;
+        const uint64_t packed = pack_burst(oom, left);
+        left = packed ? free_bytes() : left;
+        if (oom) {
+            g_oom.card += card;
+            g_oom.pack += packed;
+            if (card + packed >= OOM_ENOUGH) {
+                __atomic_store_n(&g_o2n_commit.oom_want, 0, __ATOMIC_RELEASE);
+                oom_answer(card + packed, false); /* the waiting thread's answer */
+                return true;
+            }
+        }
+    }
+    if (!oom) {
+        pack_asked();
+        left = free_bytes();
+        pack_steady(left);
+        left = free_bytes();
+    }
+    if (!oom && left >= RECLAIM_BELOW) {
+        pack_early(left);
+    }
     if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {
         if (g_ready && g_o2n_commit.enabled && o2n_heap_alias_on()) {
             o2n_zram_tidy(); /* no pass runs: room for the reserve's copies */
@@ -1578,7 +2993,13 @@ static bool tick(void)
     uint64_t want = left < RECLAIM_BELOW ? RECLAIM_BELOW - left : 0;
     want += oom ? RECLAIM_OOM_WANT : (64ull << 20);
     uint64_t refused0 = g_stat.refused;
-    bool old_form = left < g_urgent_below; /* reclaim_urgent_below_mib */
+    /* reclaim_urgent_below_mib: below it a pass runs in the old, urgent form.
+       With the LZ4 packing (ours) the fork's own bound holds as well: below
+       RECLAIM_PACK_URGENT every pass was urgent, and no pass was light. */
+    const bool lz4 = o2n_pack_on();
+    const uint64_t urgent_below =
+        lz4 && g_urgent_below < RECLAIM_PACK_URGENT ? RECLAIM_PACK_URGENT : g_urgent_below;
+    bool old_form = left < urgent_below;
     PassEnd end;
     static uint64_t spare; /* the last such pass's */
     if (oom) {
@@ -1590,9 +3011,10 @@ static bool tick(void)
     if (no_pauses) {
         aside_enter(&aside, oom);
     }
-    uint64_t got = pass(want, !oom && !old_form, g_pace.light && !oom && !old_form, oom,
-                        oom ? &waiting : NULL,
+    uint64_t got = pass(want, !oom && !old_form, !lz4 && g_pace.light && !oom && !old_form, oom,
+                        false, oom ? &waiting : NULL,
                         oom ? "of the supervisor for a failed map" : "of the supervisor", &end);
+    g_oom.passes += oom ? got : 0;
     if (no_pauses) {
         low_leave(&aside);
     }
@@ -1687,13 +3109,31 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     if (!g_ready) {
         return 0;
     }
+    /* memory_reserve_mib: a failed map takes the reserve first, at once. */
+    uint64_t res = failed ? reserve_give(want) : 0;
+    /* memory_pack_card: milliseconds, at any time. */
+    res += res < want ? o2n_pack_card_drop(want - res) : 0;
+    if (res >= want) {
+        return res;
+    }
+    want -= res;
     u64 now = armGetSystemTick();
     if (g_last_now && armTicksToNs(now - g_last_now) < RECLAIM_NOW_EVERY_NS) {
-        return 0;
+        return res;
+    }
+    if (quiet_now(&g_now_quiet_until)) {
+        g_now_skips++;
+        return res;
     }
     g_last_now = now;
+    g_service_ran = false;
     PassEnd end;
-    return pass(want, false, false, failed, NULL, "on the graphics service thread for a GPU map", &end);
+    uint64_t got = pass(want, false, false, failed, true, NULL,
+                        "on the graphics service thread for a GPU map", &end);
+    if (g_service_ran) {
+        quiet_after(&g_now_quiet_until, &g_now_quiets, got, want, "a graphics service pass");
+    }
+    return got + res;
 }
 
 /* The largest block one allocation gets, to 64 KiB, below hi. */
@@ -1720,12 +3160,13 @@ void o2n_heap_text(char *buf, size_t cap, bool largest)
 {
     struct mallinfo mi = mallinfo();
     uint64_t arena = (uint64_t)mi.arena, inside = (uint64_t)mi.fordblks;
+    const uint64_t heap = o2n_launcher_heap();
     int n = snprintf(buf, cap, "%lu of %lu KiB taken, %lu in use, %lu free in it",
-                     (unsigned long)(arena >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 10),
+                     (unsigned long)(arena >> 10), (unsigned long)(heap >> 10),
                      (unsigned long)((uint64_t)mi.uordblks >> 10),
                      (unsigned long)(inside >> 10));
     if (largest && n > 0 && (size_t)n < cap) {
-        uint64_t left = arena < O2N_LAUNCHER_HEAP ? O2N_LAUNCHER_HEAP - arena : 0;
+        uint64_t left = arena < heap ? heap - arena : 0;
         snprintf(buf + n, cap - (size_t)n, ", largest block %lu KiB",
                  (unsigned long)(largest_block(left + inside + (64u << 10)) >> 10));
     }
@@ -1880,6 +3321,7 @@ static void log_census(void)
 
 void o2n_reclaim_log_status(bool final)
 {
+    o2n_pack_log(final);
     if (g_low_win != UINT64_MAX && (g_low_win < RECLAIM_BELOW || final)) {
         O2N_INFO("memory: least free %lu MiB since the last status line (at %u frames "
                  "presented); least in the run %lu MiB (at %u frames)",
@@ -1890,21 +3332,28 @@ void o2n_reclaim_log_status(bool final)
     if (g_heap_most > g_heap_logged || final) {
         g_heap_logged = g_heap_most;
         O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB), %lu KiB in use",
-                 (unsigned long)(g_heap_most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20),
+                 (unsigned long)(g_heap_most >> 10), (unsigned long)(o2n_launcher_heap() >> 20),
                  (unsigned long)(g_heap_used >> 10));
     }
     if (!g_ready || !g_stat.passes) {
         return;
     }
-    O2N_INFO("memory reclaim: %lu MiB given back in %lu passes (%lu light; %lu pauses, longest "
-             "%lu us; %lu for a failed map, %lu stopped for one); %lu MiB free, system resource "
-             "%lu KiB left%s",
-             (unsigned long)(g_stat.bytes >> 20), (unsigned long)g_stat.passes,
-             (unsigned long)g_stat.light_passes, (unsigned long)g_stat.pauses,
-             (unsigned long)(g_stat.pause_ns_max / 1000),
-             (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
-             (unsigned long)(free_bytes() >> 20),
-             (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+    O2N_INFO_LONG("memory reclaim: %lu MiB given back in %lu passes (%lu light; %lu pauses, "
+                  "longest %lu us, %lu given up for a thread in a preemption-free section; %lu "
+                  "for a failed map, %lu stopped for one); %lu MiB free, system resource %lu "
+                  "KiB left%s",
+                  (unsigned long)(g_stat.bytes >> 20), (unsigned long)g_stat.passes,
+                  (unsigned long)g_stat.light_passes, (unsigned long)g_stat.pauses,
+                  (unsigned long)(g_stat.pause_ns_max / 1000), (unsigned long)g_stat.sections,
+                  (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
+                  (unsigned long)(free_bytes() >> 20), (unsigned long)(resource_left() >> 10),
+                  final ? "; final" : "");
+    if (g_stat.pack_stopped || g_stat.pack_unstarted) {
+        O2N_INFO("memory packing: %lu pauses could not pause the game (last 0x%x); %lu times a "
+                 "thread not started yet was left as it was",
+                 (unsigned long)g_stat.pack_stopped, g_stat.pack_stop_rc,
+                 (unsigned long)g_stat.pack_unstarted);
+    }
     if (g_stat.bg_scans) {
         O2N_INFO("memory reclaim: background passes looked for zero pages %lu times, %lu ms of "
                  "time in all; %lu passes went without a look",
@@ -1917,6 +3366,62 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)g_stat.zr_rounds,
                  (unsigned long)(g_stat.zr_work_ns / g_stat.zr_rounds / 1000ull),
                  (unsigned long)g_stat.urgent_passes, (unsigned long)g_stat.waited_passes);
+    }
+    if (g_pack_asks) {
+        O2N_INFO("memory packing: %lu graphics service passes left packing to the supervisor; "
+                 "%lu stages there, %lu MiB packed in %lu ms (%lu below %lu MiB free, reading "
+                 "in a hurry); %lu of the passes came during a pass or stage",
+                 (unsigned long)g_pack_asks, (unsigned long)g_pack_ask_stages,
+                 (unsigned long)(g_pack_ask_bytes >> 20),
+                 (unsigned long)(g_pack_ask_ns / 1000000ull), (unsigned long)g_pack_ask_hurried,
+                 (unsigned long)(PACK_HURRY >> 20), (unsigned long)g_pack_asks_busy);
+    }
+    if (g_steady_stages) {
+        O2N_INFO("memory packing: %lu steady stages (memory_pack_steady, below %lu MiB free) packed "
+                 "%lu MiB in %lu ms; %u bursts of %lu MiB or more so far",
+                 (unsigned long)g_steady_stages, (unsigned long)(g_steady_below >> 20),
+                 (unsigned long)(g_steady_bytes >> 20), (unsigned long)(g_steady_ns / 1000000ull),
+                 g_bursts, (unsigned long)(BURST_DROP >> 20));
+    }
+    if (g_card_below && (g_card_rests || g_card_shorts)) {
+        O2N_INFO("memory pack card: left alone in %lu ticks (memory_pack_card_below, %lu MiB "
+                 "or more free), memory short in %lu",
+                 (unsigned long)g_card_rests, (unsigned long)(g_card_below >> 20),
+                 (unsigned long)g_card_shorts);
+    }
+    if (g_burst_stages) {
+        O2N_INFO("memory packing: %lu burst stages (memory_pack_burst, below %lu MiB free) packed "
+                 "%lu MiB in %lu ms, %lu MiB of it chunks read before",
+                 (unsigned long)g_burst_stages, (unsigned long)(PACK_BURST_BELOW >> 20),
+                 (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
+                 (unsigned long)(g_burst_seen_bytes >> 20));
+        O2nPackGapTotals gt;
+        o2n_pack_gap_totals(&gt);
+        O2N_INFO("memory packing: hot guard: %lu guarded burst stages, %lu while off (off %lu "
+                 "times); bursts left hot chunks %lu times; %lu chunks came back hot (within %u s)",
+                 (unsigned long)g_guard.stages, (unsigned long)g_guard.open_stages,
+                 (unsigned long)g_guard.offs, (unsigned long)gt.guard_held,
+                 (unsigned long)gt.hot_backs, O2N_PACK_HOT_GAP_S);
+    }
+    if (g_burst_why_oom + g_burst_why_fall + g_burst_why_low + g_burst_low_skipped +
+        g_burst_gentle + g_burst_low_held) {
+        O2N_INFO("memory packing: burst ticks by cause: %lu for a map that found no memory, %lu "
+                 "while the free memory fell fast, %lu with only less than %lu MiB free; %lu of "
+                 "those left out (memory_pack_burst %s), %lu gentle (%lu MiB), %lu held back for "
+                 "a thrash (%u thrashes in %lu windows)",
+                 (unsigned long)g_burst_why_oom, (unsigned long)g_burst_why_fall,
+                 (unsigned long)g_burst_why_low, (unsigned long)(PACK_HURRY >> 20),
+                 (unsigned long)g_burst_low_skipped, burst_mode_name(g_burst_pack),
+                 (unsigned long)g_burst_gentle, (unsigned long)(g_burst_gentle_bytes >> 20),
+                 (unsigned long)g_burst_low_held, g_policy.thrashes,
+                 (unsigned long)g_pol_windows);
+    }
+    if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
+        O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "
+                 "graphics service passes off %lu times, %lu left out",
+                 (unsigned long)(g_backoff_ns / 1000000ull), (unsigned long)g_pack_quiets,
+                 (unsigned long)g_pack_skips, (unsigned long)g_now_quiets,
+                 (unsigned long)g_now_skips);
     }
     log_scan();
     log_census();
@@ -2079,8 +3584,48 @@ static bool own_self_test(void)
     return ok;
 }
 
+/* EVT167, at boot, on the first chunk of the heap range: a first touch with
+   the thread's preemption disable count set, as inside the SDK's
+   preemption-free sections. The kernel pins the thread at the fault; the
+   exception entry sends it to o2n_unpin_tramp, which brings the memory in, and
+   every register must be as it was. Everything is undone. On a failure the
+   lazy heap is not packed (a packed chunk is what such a section would most
+   likely find missing). */
+static void section_self_test(void)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (c->limit || !c->enabled) {
+        return;
+    }
+    const uint64_t chunk = 1ull << c->shift, lets0 = g_o2n_unpin_count;
+    o2n_summary_write("Stopped in the preemption-free section self-test at boot (a touch of fresh "
+                      "memory did not resume). See last.log.");
+    O2N_INFO("memory: section self-test on 0x%lx (if the log ends here, a fault inside a "
+             "preemption-free section does not resume)",
+             (unsigned long)c->base);
+    o2n_logfile_pump();
+    __atomic_store_n(&c->limit, chunk, __ATOMIC_RELEASE);
+    char why[160];
+    bool pinned = false;
+    const char *bad = o2n_commit_check_fault(c->base, true, &pinned, why, sizeof(why));
+    __atomic_store_n(&c->limit, 0, __ATOMIC_RELEASE);
+    o2n_commit_release(c, o2n_heap_unmap); /* the plain unmap unless the heap is aliased */
+    const uint64_t lets = g_o2n_unpin_count - lets0;
+    O2N_INFO("memory: section self-test: a fault with the preemption count set: %s; let go at the "
+             "entry %lu times, %s after it -> %s",
+             bad ? bad : "every register preserved", (unsigned long)lets,
+             pinned ? "pinned" : "not pinned", bad ? "FAILED" : "ok");
+    if (bad) {
+        O2N_ERR("memory packing: the lazy heap is left out (the section self-test failed)");
+        o2n_pack_lazy_off();
+    }
+}
+
 void o2n_reclaim_own(void)
 {
+    if (g_ready) {
+        section_self_test();
+    }
     if (!g_ready || !g_own_hi) {
         O2N_INFO("memory reclaim: the memory the game maps itself is not given back (reclaims "
                  "are off, or there is no range for it)");
@@ -2097,6 +3642,7 @@ void o2n_reclaim_own(void)
         return;
     }
     g_own_on = true;
+    g_pack_own = o2n_pack_own_init();
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "
              "memory the game maps itself (0x%lx..0x%lx) outside the NVN pools, in runs of at "
              "most %lu KiB",
@@ -2130,5 +3676,9 @@ bool o2n_reclaim_init(void)
         return false;
     }
     g_ready = true;
+    if (g_o2n_gate.pack_store) {
+        o2n_pack_init(g_o2n_gate.pack_store, O2N_PACK_STORE_SIZE);
+        o2n_commit_set_pack(c, &g_o2n_pack_bits, o2n_pack_restore_one, o2n_pack_discard);
+    }
     return true;
 }

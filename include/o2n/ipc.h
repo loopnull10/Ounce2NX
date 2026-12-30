@@ -188,6 +188,9 @@ void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs);
    answered with O2N_FS_RC_PARTITION_NOT_FOUND, as for a title without a
    RomFS, each logged once. Off (the default): as before. Before game entry. */
 void o2n_ipc_set_title_romfs(bool on);
+/* Before game entry. all: every read of that storage is logged (offset and
+   size, to tell which files the game reads), not only the first ones. */
+void o2n_ipc_set_rom_trace(bool all);
 /* The DLC served (o2n/dlc.h), each item's data an O2nIpcRomStorage. With
    at least one, the game's aoc:u session gets the local answers o2n_dlc_aoc
    names and fsp-srv 202 for a served data ID gets a local IStorage of that
@@ -219,10 +222,11 @@ void o2n_ipc_set_ro(O2nIpcFn serve, O2nIpcRunFn run, uint32_t timeout_ms);
 
 /* Boot, before the game runs: the language code (at most 7 bytes) the game
    gets from IApplicationFunctions 21 (GetDesiredLanguage) in place of the
-   console's answer (the language setting, else game.ini's). NULL or "": the
-   console's answer.
-   The console's answer is logged once either way. */
-void o2n_ipc_set_language(const char *code);
+   console's answer (the language setting, else game.ini's: o2n_language).
+   NULL or "": the console's answer. from names the file it came from, for
+   the log (NULL: "settings"). The console's answer is logged once either
+   way. */
+void o2n_ipc_set_language(const char *code, const char *from);
 
 /* The check that game memory may be read (the gate's o2n_gate_readable),
    for the argument bytes in the library applet log. NULL, the default and
@@ -317,6 +321,17 @@ void o2n_ipc_log_busiest(void);
    before the game asked. The game asks again when am tells it the mode
    changed. */
 int o2n_ipc_operation_mode(void);
+/* The console's real operation mode: 0 handheld, 1 docked, -1 unknown. From
+   am's GetOperationMode answers to the game before console_mode or
+   game_mode rewrite them (the game asks again after am's "operation mode
+   changed" message), and until the first one the mode boot seeds. Any
+   thread. */
+int o2n_ipc_real_operation_mode(void);
+void o2n_ipc_seed_real_operation_mode(int mode);
+/* game_mode = handheld (o2n/config.h): the game reads handheld in both am
+   answers; o2n_ipc_operation_mode still gives the console's mode. Boot,
+   before the game starts. */
+void o2n_ipc_set_game_handheld(bool on);
 /* The console mode the game is told (O2nConsoleMode, the settings'
    console_mode): auto passes am's answers; handheld or docked rewrites
    ICommonStateGetter's GetOperationMode (0 or 1), GetPerformanceMode (0 or

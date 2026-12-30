@@ -196,7 +196,10 @@ def cache_dir():
 
 
 def file_stamp(local):
-    """(real path, size, date in ns) of a local file: what the cache keys on."""
+    """(real path, size, date in ns) of a local file: what the cache keys on.
+    None for a local that is no file of its own (open_local)."""
+    if hasattr(local, "open"):
+        return None
     st = os.stat(local)
     return os.path.realpath(local), st.st_size, st.st_mtime_ns
 
@@ -212,6 +215,7 @@ class HashCache:
         self.files = None  # {real path: [size, date ns, {"<base>:<size>": sha256}, day used]}
         self.dirty = False
         self.read_bytes = 0  # bytes read to hash them here (not while sending)
+        self.unfiled = {}  # hashes of locals that are no files: for this run only
 
     def _load(self):
         if self.files is None:
@@ -257,6 +261,14 @@ class HashCache:
         """The SHA-256 of size bytes of local from base: from the cache, else
         read (and kept)."""
         stamp = file_stamp(local)
+        if stamp is None:
+            # No file of its own (open_local): nothing to key a kept hash on.
+            key = (id(local), base, size)
+            if key not in self.unfiled:
+                with open_local(local) as f:
+                    self.unfiled[key] = (local, file_sha256(f, base, size, CHUNK, self.hear))
+                self.read_bytes += size
+            return self.unfiled[key][1]
         sha = self.get(stamp, base, size)
         if sha is None:
             with open(local, "rb") as f:
@@ -317,6 +329,16 @@ def owned(path):
     if path != ROOT and not path.startswith(ROOT + "/"):
         raise CardError("refusing to write outside %s: %s" % (ROOT, path))
     return path
+
+
+def open_local(local):
+    """A local file to read: a path, or an object with open() and size (a
+    packed RomFS part read from its folder, tools/host/o2n_romfs_pack.py)."""
+    return local.open() if hasattr(local, "open") else open(local, "rb")
+
+
+def local_size(local):
+    return local.size if hasattr(local, "open") else os.path.getsize(local)
 
 
 def file_sha256(f, offset, length, chunk=1 << 20, hear=None):
@@ -382,7 +404,7 @@ def flush_file(f):
 def copy_range(src, base, size, dst, progress=None, hasher=None):
     """size bytes of the file src from base into a new file dst; hasher, when
     given, hears the bytes."""
-    with open(src, "rb") as f, open(dst, "wb") as o:
+    with open_local(src) as f, open(dst, "wb") as o:
         f.seek(base)
         left = size
         while left > 0:
@@ -770,7 +792,7 @@ class Card:
         size. A file of a list folder goes into its list (digest: the
         bytes' SHA-256 when known). quiet: no line, no progress."""
         path = owned(path)
-        size = os.path.getsize(local) - base if size is None else size
+        size = local_size(local) - base if size is None else size
         check = self.checks[1 if full else 0]
         listed = self.lists.hit(path) is not None
 
@@ -793,8 +815,9 @@ class Card:
             self.lists.cut(self.lists.hit(path)[0])
         self.mkdirs(posixpath.dirname(path))
         part = self.part_of(path)
-        stamp = file_stamp(local) if listed and digest is None else None
-        self.hashing, self.hashed = (hashlib.sha256() if stamp else None), False
+        hash_it = listed and digest is None
+        stamp = file_stamp(local) if hash_it else None
+        self.hashing, self.hashed = (hashlib.sha256() if hash_it else None), False
         t0 = time.time()
         try:
             have = self.send(local, base, size, part, progress()) or 0
@@ -813,7 +836,7 @@ class Card:
         if listed:
             if digest is None and hasher is not None and hashed:
                 digest = hasher.hexdigest()
-                if file_stamp(local) == stamp:
+                if stamp is not None and file_stamp(local) == stamp:
                     hash_cache().put(stamp, base, size, digest)
             self.lists.seen(path, digest or hash_cache().sha256(local, base, size), size)
         if not quiet:
@@ -986,7 +1009,13 @@ class FtpCard(Card):
         for p in owned(path).strip("/").split("/"):
             cur += "/" + p
             if cur not in self.made and not self.exists(cur):
-                self.ftp.mkd(cur)
+                try:
+                    self.ftp.mkd(cur)
+                except error_perm as e:
+                    # DBI's FTP lists /switch but refuses CWD into some
+                    # folders; its MKD then says the folder exists.
+                    if "exist" not in str(e).lower():
+                        raise
             self.made.add(cur)
 
     def _rename(self, src, dst):
@@ -1019,7 +1048,7 @@ class FtpCard(Card):
         return h.hexdigest()
 
     def holds(self, local, base, size, path, full):
-        with open(local, "rb") as f:
+        with open_local(local) as f:
             if full:
                 return self.sha256(path) == file_sha256(f, base, size)
             return all(self.range_sha256(path, off, n) == file_sha256(f, base + off, n)
@@ -1035,7 +1064,7 @@ class FtpCard(Card):
         # A STOR with no bytes makes an empty file: game data has some.
         if have < size or on_card is None:
             progress.skip = have
-            with open(local, "rb") as f:
+            with open_local(local) as f:
                 if h is not None and have:
                     feed(h, f, base, have, CHUNK)  # what a stopped copy sent
                 f.seek(base + have)
@@ -1043,7 +1072,7 @@ class FtpCard(Card):
                                     Slice(f, size - have, h), blocksize=1 << 16,
                                     callback=lambda b: progress(len(b)))
         elif h is not None:
-            with open(local, "rb") as f:
+            with open_local(local) as f:
                 feed(h, f, base, size, CHUNK)  # all sent before
         self.hashed = h is not None
         return have
@@ -1146,7 +1175,7 @@ class LocalCard(Card):
 
     def holds(self, local, base, size, path, full):
         ranges = [(0, size)] if full else sample_offsets(size)
-        with open(local, "rb") as a, open(self.at(path), "rb") as b:
+        with open_local(local) as a, open(self.at(path), "rb") as b:
             return all(file_sha256(a, base + off, n) == file_sha256(b, off, n)
                        for off, n in ranges)
 
@@ -1402,7 +1431,7 @@ def ftp_connect():
         raise CardError("the FTP port %s is not a port number" % port)
     ftp = FTP()
     try:
-        ftp.connect(host, int(port), timeout=20)
+        ftp.connect(host, int(port), timeout=int(os.environ.get("O2N_FTP_TIMEOUT", "20")))
         ftp.login(os.environ.get("O2N_FTP_USER", "anonymous"), os.environ.get("O2N_FTP_PASS", ""))
     except error_perm as e:
         ftp.close()

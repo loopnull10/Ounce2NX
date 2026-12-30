@@ -822,7 +822,7 @@ static void check_pack(Ctx *x, const Unit *u)
     O2nRomfsPackIndex ix;
     O2nRomfsPackItem it;
     char err[160];
-    int rc = o2n_romfs_pack_open(d, (size_t)size, &ix, err, sizeof(err));
+    int rc = o2n_romfs_pack_open(d, (size_t)size, size, &ix, err, sizeof(err));
     while (rc == 0 && (rc = o2n_romfs_pack_next(d, (size_t)size, &ix, &it, err, sizeof(err))) == 1) {
         rc = 0;
     }

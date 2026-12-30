@@ -6,6 +6,7 @@ folder in `games/`:
 
 ```
 games/<folder>/
+├─ README.md          the game's page: what works, its settings
 ├─ profile.ini        name, title ID, version, memory, settings defaults
 ├─ patches/*.ini      patches and option sets, read in name order
 ├─ asm/*.s            cave code, turned into patches/*.ini (optional)
@@ -74,7 +75,8 @@ is left out:
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
 - settings defaults: `render`, `dynamic_floor`, `texture_size`,
   `performance_profile` and the like, as in `config/settings.ini.example`;
-- patches, options, scene sizes, shader swaps and GPU switches.
+- patches, options, scene sizes and shader swaps;
+- GPU and memory switches: [engine-switches.md](engine-switches.md).
 
 The profiles in `games/` show them in use, each with a comment. Some of
 the GPU and timing keys:
@@ -87,6 +89,28 @@ the GPU and timing keys:
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `caller_priority = current` | after a wait for the graphics thread, a game thread keeps the priority it has then instead of getting back the one the game gave it. Only for a game that runs worse without this line |
+
+## Language
+
+`language = <code>` tells the game which language to use in place of the
+console's: when the game asks the system for its language
+(IApplicationFunctions 21, GetDesiredLanguage), it gets this code. The
+codes are the system's: `ja`, `en-US`, `fr`, `de`, `it`, `es`, `zh-CN`,
+`ko`, `nl`, `pt`, `ru`, `zh-TW`, `en-GB`, `fr-CA`, `es-419`, `zh-Hans`,
+`zh-Hant` and `pt-BR` (letters, digits and `-`, at most 7 characters). A
+value that is not a code stops the boot with the line. The key goes in
+`profile.ini` like the other game keys, and from there into `game.ini`:
+
+```
+language = pt-BR
+```
+
+A player does not need to edit `game.ini`: **Language** in the settings
+app (under **Console**) writes `language` to the game's `settings.ini`,
+which goes over the profile's. The game is told, in this order:
+`settings.ini`'s `language`, `game.ini`'s, the console's own. **Game's
+default** (`language = game`, or no line) leaves it to `game.ini` and the
+console ([usage.md](usage.md)).
 
 ## Patches
 
@@ -113,6 +137,26 @@ that the two match.
 ```bash
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
+
+## How often an environment map is drawn
+
+A game that draws the scene around the camera into a small cube map, a face
+a frame, pays a whole scene pass for it. `cube_faces` names an instruction
+that runs once a frame for each map being made, after the game read how many
+more faces to draw now (`w<a>`) and how many are drawn (`w<b>`); `w<c>` is
+the map's place in the list and `x<d>` the list's address (a game can have a
+list for each of its scenes). With `gpu_probe_every = <n>` (1 to 60, off
+without it) the runtime sets `w<a>` to 0 in all but every n-th frame. The
+place must be one where 0 means "nothing this time" to the game's code.
+
+```
+cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]
+gpu_probe_every = 4
+gpu_probe_every = 4 alternate
+```
+
+`alternate` turns it off and on with the frame pacing summaries, so one run
+compares both. The summaries say what a face costs and what was saved.
 
 ## Options
 
@@ -145,6 +189,28 @@ scene_fxaa = @aa:fxaa on
 
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
+
+A choice can also leave out shaders' work (`gpu_skip`,
+[engine-switches.md](engine-switches.md)) while it is on. The keys of a
+`gpu_skip = @<name> ...` line count toward its 64 keys whether the choice
+is on or not:
+
+```
+option = fog:game on Volumetric fog: On (the game's)
+option = fog:off off Volumetric fog: Off
+gpu_skip = @fog:off 9e6b00b050e30801 6ad776ca0a3d72b4
+```
+
+With the player's per-mode settings (`[handheld]`, `[handheld_charging]`,
+`[handheld_charging_usb]`, `[handheld_charging_official]` and `[docked]` in
+`settings.ini`, sys-clk's profiles, [usage.md](usage.md)), a choice whose
+only effects are `gpu_skip` lines switches as soon as the console is docked
+or a charger goes in or out. A
+choice of a group in which any choice has a patch, a shader swap, a
+`shader_depth_off`, `gpu_max_anisotropy` or `scene_fxaa` line takes effect
+at the next start in that mode: those are set when the game starts. So keep
+an option that only leaves shaders out apart from one that patches code,
+if both are wanted per mode.
 
 ## Several updates
 

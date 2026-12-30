@@ -51,6 +51,7 @@
 #include <stdint.h>
 
 #include "o2n/config.h"
+#include "o2n/cubefaces.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 
@@ -98,6 +99,15 @@ void o2n_probe_set_gate(uint32_t slot, uint32_t reg);
    the register its instruction reads. Its hits go to o2n_nvn_scene_gpu_time
    (o2n/gfx.h), which may set that register; they are not logged. */
 void o2n_probe_set_load(uint32_t slot, uint32_t reg);
+/* Boot: the veneer of game.ini's cube_faces (O2N_PROBE_SLOTS: none), its
+   registers (more, done, place, list) and gpu_probe_every. Its hits go to
+   o2n_cube_faces_ask (o2n/cubefaces.h); they are not logged. */
+void o2n_probe_set_cube(uint32_t slot, const uint8_t reg[4], uint32_t every);
+/* Service thread: turns the wait on or off (gpu_probe_every's alternate).
+   Returns false when there is no hook. */
+bool o2n_probe_cube_on(bool on);
+/* The counts so far; false when there is no hook. Any thread. */
+bool o2n_probe_cube_counts(O2nCubeCounts *out);
 /* Boot: the veneer of game.ini's frame_steps (O2N_PROBE_SLOTS: none) and the
    register its instruction's frame reads. Its hits go to
    o2n_nvn_frame_steps (o2n/gfx.h), which sets that register; they are not

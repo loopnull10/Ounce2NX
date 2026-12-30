@@ -25,8 +25,9 @@
 #define O2N_GAME_LOG_MAX 4
 #define O2N_PROBE_MAX 8
 /* Probe veneers: the probes, the present gate (present_gate), the scene
-   GPU time (scene_gpu_time) and the frame steps (frame_steps). */
-#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 3)
+   GPU time (scene_gpu_time), the environment map's faces (cube_faces) and
+   the frame steps (frame_steps). */
+#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 4)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
 #define O2N_OPTION_MAX 48
@@ -104,6 +105,76 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
+/* Per-mode settings: settings.ini sections named after sys-clk's profiles
+   (retronx-team/sys-clk, SysClkProfile and its config.ini keys):
+   [handheld], [docked], [handheld_charging], [handheld_charging_usb] and
+   [handheld_charging_official]. Handheld and docked keep the indexes of
+   am's operation mode (0 handheld, 1 docked). The console is in one of
+   handheld, docked, handheld_charging_usb or handheld_charging_official
+   (o2n_mode_profile); handheld_charging is never the console's profile
+   itself, only what both charger profiles fall back to. */
+enum {
+    O2N_MODE_HANDHELD = 0,
+    O2N_MODE_DOCKED = 1,
+    O2N_MODE_CHARGING = 2,          /* handheld_charging */
+    O2N_MODE_CHARGING_USB = 3,      /* handheld_charging_usb */
+    O2N_MODE_CHARGING_OFFICIAL = 4, /* handheld_charging_official */
+    O2N_MODE_COUNT = 5,
+};
+/* psm's charger types (libnx PsmChargerType). */
+enum {
+    O2N_CHARGER_NONE = 0,          /* Unconnected */
+    O2N_CHARGER_ENOUGH_POWER = 1,  /* EnoughPower: the official charger, a dock's supply */
+    O2N_CHARGER_LOW_POWER = 2,     /* LowPower: a lower-power USB-PD supply */
+    O2N_CHARGER_NOT_SUPPORTED = 3, /* NotSupported: no common USB-PD mode */
+};
+/* Which keys a section sets (O2nModeSection set). */
+enum {
+    O2N_MODE_SET_FPS = 1u << 0,       /* fps_limit */
+    O2N_MODE_SET_RENDER = 1u << 1,    /* render */
+    O2N_MODE_SET_DYNAMIC = 1u << 2,   /* dynamic */
+    O2N_MODE_SET_FLOOR = 1u << 3,     /* dynamic_floor */
+    O2N_MODE_SET_UPSCALING = 1u << 4, /* upscaling */
+    O2N_MODE_SET_TEXTURE = 1u << 5,   /* texture_size */
+};
+/* The keys of one mode's section: each one set (set bit, or an option
+   choice) overrides the base settings in that mode (o2n_config_for_mode).
+   Values as the base keys take them. */
+typedef struct {
+    uint32_t set; /* O2N_MODE_SET_* */
+    uint32_t fps_limit;
+    uint16_t render_w, render_h;
+    bool dynamic;
+    uint16_t floor_w, floor_h;
+    char upscaling[O2N_OPTION_NAME_MAX]; /* empty: none */
+    uint32_t texture_size;
+    /* option = <name> on|off lines. A choice for a member of a group
+       ("<group>:<value>") replaces the base choices for the whole group in
+       that mode; the section's lines for that group then decide it as the
+       base lines do (o2n_option_on). */
+    char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
+    bool option_on[O2N_OPTION_MAX];
+    uint32_t option_count;
+} O2nModeSection;
+/* A settings.ini line that was ignored: one in or after a section, or a
+   base key that logs a bad value (language). The boot logs each one
+   (o2n_config_ignored_text); it never stops the boot. */
+enum {
+    O2N_IGNORED_KEY = 1,     /* a key that is not per mode (or unknown) */
+    O2N_IGNORED_VALUE = 2,   /* a per-mode key with a value it does not take */
+    O2N_IGNORED_SECTION = 3, /* a section other than the profiles' */
+    O2N_IGNORED_FULL = 4,    /* an option choice past O2N_OPTION_MAX */
+    O2N_IGNORED_BASE = 5,    /* a base key with a value it does not take */
+};
+#define O2N_IGNORED_MAX 8
+typedef struct {
+    uint16_t line;   /* 1-based */
+    uint8_t reason;  /* O2N_IGNORED_* */
+    uint8_t section; /* O2N_MODE_*, or O2N_MODE_COUNT for an unknown section or
+                        a base key */
+    char key[24];    /* the key or section name, cut to fit */
+} O2nIgnoredLine;
+
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
@@ -155,7 +226,9 @@ typedef struct {
     bool texture_size_set;
     /* ram_compression = on|off: compress cold heap memory when the process
        runs short (o2n/zram.h). ram_compression_set: it came from the file
-       (or the settings app); until then the profile's (O2nGameInfo). */
+       (or the settings app); until then the profile's (O2nGameInfo). A run
+       whose game.ini asks for the LZ4 packing keeps it off whatever this
+       says (o2n_memory_packer). */
     bool ram_compression;
     bool ram_compression_set;
     /* fourth_core = off|on|service (0 off, 1 on, 2 service, as O2nGameInfo
@@ -198,11 +271,16 @@ typedef struct {
        perf_profile). */
     uint32_t perf_profile;
     bool perf_profile_set;
-    /* language = console|<code>: the language the game is told
-       (GetDesiredLanguage, ipc.c), a language code such as pt-BR; empty
-       (console) passes the console's answer. language_set: it came from the
-       file (or the settings app); until then o2n_config_game_defaults takes
-       game.ini's (O2nGameInfo language). */
+    /* language = console|<code>|game: the language the game is told
+       (IApplicationFunctions 21, GetDesiredLanguage, ipc.c), a language
+       code as o2n_language_valid takes them, such as pt-BR; empty (console)
+       passes the console's answer. language_set: it came from the file (or
+       the settings app); until then o2n_config_game_defaults takes
+       game.ini's (O2nGameInfo language). game is the same as no line: not
+       set, game.ini's language, else the console's. Not per mode. A bad
+       value keeps what came before and is recorded in ignored
+       (O2N_IGNORED_BASE); the boot logs it and goes on. o2n_language gives
+       the language in effect and where it is from. */
     char language[8];
     bool language_set;
     /* The picture sent when docked: 720 (the default; the console scales
@@ -228,14 +306,34 @@ typedef struct {
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
+    /* Per-mode profiles: optional sections after the base keys, named
+       after sys-clk's profiles (O2N_MODE_*; every key after a section
+       header belongs to that section). Their keys override the base
+       settings while the console is in that profile (the console's real
+       mode, not console_mode, and its charger), through the fallback chain
+       (o2n_config_for_mode): fps_limit,
+       render, dynamic, dynamic_floor, upscaling, texture_size and option
+       lines. The runtime picks the profile the console is in at boot and
+       follows dock and charger changes while the game runs
+       (src/runtime/modeprof.c); the settings app keeps the sections when it
+       rewrites the file. */
+    O2nModeSection mode[O2N_MODE_COUNT];
+    /* Lines that were ignored: the sections' and bad language lines (the
+       first O2N_IGNORED_MAX; ignored_n counts them all). */
+    O2nIgnoredLine ignored[O2N_IGNORED_MAX];
+    uint32_t ignored_n;
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
-/* Missing file: defaults, returns true. Unknown keys are ignored. */
+/* Missing file: defaults, returns true. Unknown keys are ignored (in a
+   section: recorded in cfg->ignored). */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
-/* Writes cfg into the file at path. Its comments and unknown keys stay, and
-   a key with a _set flag has a line only when that is set. False when it
-   cannot be read or written: the file is then as it was. */
+/* Writes cfg into the file at path. The base keys: the file's comments and
+   unknown keys stay, and a key with a _set flag has a line only when that
+   is set. Then the profile sections that set anything, in a fixed order:
+   what the file had from its first section header on is written anew from
+   cfg (comments and ignored lines there are not kept). False when it cannot
+   be read or written: the file is then as it was. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* The same, but a key the file does not have gets a line only when it differs
    from def: a default that changes later then reaches the player. */
@@ -246,6 +344,39 @@ void o2n_config_repair(const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on);
+/* A profile's section name ("handheld", "handheld_charging_usb", ...; sys-clk's
+   names), or "?" for another value. */
+const char *o2n_mode_name(uint32_t mode);
+/* The profile of the console: docked when operation mode is 1 (docked);
+   else by the charger type (O2N_CHARGER_*), as sys-clk's
+   Board::GetProfile: EnoughPower handheld_charging_official, LowPower
+   handheld_charging_usb, anything else (none, NotSupported, unknown: -1)
+   handheld. */
+uint32_t o2n_mode_profile(int op_mode, int charger);
+/* The profile mode's settings fall back to for a key its section does not
+   set (sys-clk's Config::GetAutoClockHz order): the charger profiles to
+   handheld_charging, handheld_charging to handheld; handheld and docked to
+   the base settings (-1). */
+int o2n_mode_parent(uint32_t mode);
+/* Whether mode's section sets anything. */
+bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode);
+/* out = cfg with mode's sections on top, from the last fallback to mode
+   itself (handheld_charging_usb: [handheld], then [handheld_charging], then
+   [handheld_charging_usb]; out may be cfg): each key a section sets
+   replaces the one below (its *_set flag set too), and its option choices
+   replace those below for the same option, or for a group member those for
+   every member of that group. Sections and the ignored lines are copied as
+   they are. A mode out of range gives cfg. */
+void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out);
+/* The nearest profile in mode's fallback chain, mode excluded, whose
+   section sets anything, or -1 when none does (the base settings). */
+int o2n_mode_fallback(const O2nConfig *cfg, uint32_t mode);
+/* Replaces dst's choices for option `name` (for a group member: for every
+   member of its group) by src's. False when dst has no room. */
+bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name);
+/* The ignored line i (< min(ignored_n, O2N_IGNORED_MAX)) as one sentence
+   for the log. */
+void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t outsz);
 
 typedef enum {
     O2N_MEMORY_LAZY = 0, /* heap mapped on first touch (o2n/commit.h); default */
@@ -287,6 +418,10 @@ int o2n_perf_profile_index(uint32_t id);
 #define O2N_LAZY_HEAP_MIB_MIN 512u
 #define O2N_LAZY_HEAP_MIB_MAX 30720u
 #define O2N_LAZY_CHUNK_KIB_DEFAULT 64u
+
+/* gpu_driver_mib: the GPU driver's transfer memory, MiB (gfx_service.c). */
+#define O2N_GPU_DRIVER_MIB_DEFAULT 24u
+#define O2N_GPU_DRIVER_MIB_MAX 128u
 
 /* A named option set from game.ini:
      option = <name> on|off <label>
@@ -403,7 +538,15 @@ typedef struct {
     uint16_t w, h;
 } O2nSize;
 
-enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
+enum {
+    O2N_BARRIER_L2_OFF = 0,
+    O2N_BARRIER_L2_ON = 1,
+    O2N_BARRIER_L2_ALTERNATE = 2,
+    O2N_BARRIER_L2_COMPUTE = 3, /* o2n/barrierl2.h */
+    O2N_BARRIER_L2_WAITS = 4
+};
+/* The compute shaders gpu_barrier_l2 = compute may name. */
+#define O2N_BARRIER_L2_KEYS_MAX 8u
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum {
     O2N_PRESENT_WAIT_SERVICE = 0,
@@ -420,6 +563,18 @@ enum {
     O2N_NVN_ASK_ALTERNATE = 3
 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
+enum {
+    O2N_COMPUTE_WAIT_OFF = 0,
+    O2N_COMPUTE_WAIT_ON = 1,
+    O2N_COMPUTE_WAIT_ALTERNATE = 2,
+    O2N_COMPUTE_WAIT_DRAWS = 3
+};
+enum {
+    O2N_COND_WAIT_OFF = 0,
+    O2N_COND_WAIT_ON = 1,
+    O2N_COND_WAIT_NEEDED = 2,
+    O2N_COND_WAIT_STORES = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
@@ -498,6 +653,22 @@ typedef struct {
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    /* game_cores = 3 | 6 (default 3): the cores the game is told it has
+       (GetInfo CoreMask). 6: the Switch 2's, folded onto the Switch 1's
+       three; a game that keys its job workers by core needs all six. */
+    uint8_t game_cores;
+    /* runtime_threads = full | lean (default full). lean leaves more of an
+       application's 96 threads to a game that needs nearly all of them
+       (Mario Kart World): one critical-section fault helper on any core
+       instead of three (o2n/pinfault.h), libvpx decoding on the decoder's
+       worker alone (vpx_glue.h), and no shader prefetch thread (a shader
+       is read when first drawn). A bad value sets mem_bad_line. */
+    bool lean_threads;
+    /* gpu_driver_mib = 24..128 (default 24): the GPU driver's transfer
+       memory (gfx_service.c O2N_NV_TRANSFERMEM). Above 24 the runtime heap
+       (O2N_LAUNCHER_HEAP) grows by the difference, so the runtime keeps
+       what it had. A bad value sets mem_bad_line. */
+    uint32_t gpu_driver_mib;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */
     bool lazy_alias;
@@ -508,7 +679,9 @@ typedef struct {
     bool zram_pools;
     /* gpu_map_headroom_mib (0..1024, default 128): memory kept free for the
        game's heap when the runtime maps lazy memory for the GPU; a map that
-       would cut into it is refused (what uses it reads the stand-in). */
+       would cut into it is refused (what uses it reads the stand-in). The
+       same key as headroom_mib below, read once into both: a bad line sets
+       headroom_bad_line (the boot refuses), not mem_bad_line. */
     uint32_t map_headroom_mib;
     /* gpu_map_quick = off | on (default off): a GPU map of new lazy memory
        at most a quarter of map_headroom_mib that fits above the 4 MiB floor
@@ -535,6 +708,27 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
+    /* shader_code_ahead = off | half | on (default on): the next shader code
+       block is made at a present, from the GPU arena's room, so that a
+       scene's burst of shader loads finds it made (nvn_dk.c code_ahead,
+       o2n/codeblk.h O2N_CODE_AHEAD_*): half (EVT217) once half of the block
+       in use is full, on as soon as a load took the one made before. A bad
+       value sets mem_bad_line. */
+    uint8_t shader_code_ahead;
+    /* shader_code_small = on | off (default on): a shader load that finds no
+       code block made ahead tries the GPU arena's room without waiting for
+       memory, a whole block, then smaller ones down to what the shader needs,
+       before the block made the way that waits for memory (EVT218: 2 and 3 s).
+       A bad value sets mem_bad_line. */
+    bool shader_code_small;
+    /* gpu_queue_scratch_kib = 0 | 8..128 (default 0): the first queue's GPU
+       scratch per warp, at most this many KiB (x 256 warps: 2 to 32 MiB of
+       the GPU arena); 0 gives it what the pack's largest graphics module
+       needs (Zelda's shaders.pack: 64 KiB, 16 MiB, while EVT218's loaded
+       graphics shaders needed at most 3 KiB). A graphics shader that needs
+       more is not loaded, a compute one runs on the big-scratch queue
+       (nvn_dk.c pack_open). A bad value sets mem_bad_line. */
+    uint32_t queue_scratch_kib;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
        pass for a thread waiting for memory or a failed map does
@@ -567,6 +761,10 @@ typedef struct {
     char romfs_hide[O2N_ROMFS_HIDE_MAX][O2N_ROMFS_HIDE_LEN];
     uint32_t romfs_hide_count;
     uint32_t romfs_hide_bad_line;
+    /* temporary_storage = <bytes>: the runtime creates the title's nn::fs temporary storage of that size
+       before game entry, when the console has none (the system did not, for an Ounce2NX title). A game
+       that mounts it (Zelda: Ocarina of Time at boot) aborts with 2002-1002 without it. 0: not made. */
+    uint64_t temporary_storage;
     /* ExeFS modules left out of the load (exefs_hide lines): a subsdk the
        game links but never calls on this console, such as a Vulkan or
        OpenGL driver when the profile turns the game to NVN. Its code takes
@@ -579,8 +777,9 @@ typedef struct {
     uint32_t exefs_hide_bad_line;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
-       such as "en-US". Empty: the console's answer. The default of the
-       settings' language (O2nConfig language). An invalid value sets
+       such as "en-US" (o2n_language_valid). Empty: the console's answer.
+       The default of the settings' language (O2nConfig language), which
+       goes over it (o2n_language). An invalid value sets
        language_bad_line; the boot then refuses. */
     char language[8];
     uint32_t language_bad_line;
@@ -604,15 +803,23 @@ typedef struct {
        nvn_discard_bad_line; the boot refuses. */
     uint32_t nvn_discard_pool;
     uint32_t nvn_discard_bad_line;
-    /* gpu_barrier_l2 = off | on | alternate: whether a game barrier that
-       invalidates texture or shader caches also flushes and invalidates the
-       GPU's L2 cache (O2N_BARRIER_L2_*). off, the default, is what the
-       Switch 1 driver does: only barriers that ask for it (bit 0x100) flush
-       the L2. deko3d also does it after every queue flush, and the runtime
-       flushes after every submit. alternate switches with every frame
-       pacing summary (600 frames), to compare the two. An invalid line sets
-       barrier_l2_bad_line; the boot refuses. */
+    /* gpu_barrier_l2 = off | on | alternate | compute [keys] | waits:
+       whether a game barrier that invalidates texture or shader caches also
+       flushes and invalidates the GPU's L2 cache (O2N_BARRIER_L2_*). off,
+       the default, is what the Switch 1 driver does: only barriers that ask
+       for it (bit 0x100) flush the L2. deko3d also does it after every queue
+       flush, and the runtime flushes after every submit. alternate switches
+       with every frame pacing summary (600 frames), to compare the two.
+       compute and waits flush only at the first such barrier after a game
+       dispatch (of one of the up to O2N_BARRIER_L2_KEYS_MAX compute shaders
+       in barrier_l2_keys, when the line names any) or after a wait for an
+       event or sync on the same queue, and wait for the GPU before that
+       flush (as gpu_l2_wait barriers does), whatever gpu_l2_wait says
+       (o2n/barrierl2.h). An invalid line sets barrier_l2_bad_line; the boot
+       refuses. */
     uint32_t barrier_l2;
+    uint32_t barrier_l2_nkeys;
+    uint64_t barrier_l2_keys[O2N_BARRIER_L2_KEYS_MAX];
     uint32_t barrier_l2_bad_line;
     /* gpu_bind_cache = off | on | alternate: whether a draw sends only the
        graphics bindings (uniform and storage buffers, textures, images)
@@ -739,6 +946,348 @@ typedef struct {
        boot refuses. */
     uint32_t tiled_cache;
     uint32_t tiled_cache_bad_line;
+    /* gpu_zcull = on | off: whether the game's queues use the GPU's Zcull
+       (coarse depth culling by screen tile; on, the default, 0, as deko3d
+       does) or are made without it (off, 1: no Zcull context, no Zcull
+       region; per-pixel depth tests are unchanged). One key with the
+       all | main | off form below (zcull): on is all, and zcull_off is 1
+       exactly when zcull is 2 (off). An invalid line sets zcull_bad_line
+       (below); the boot refuses. */
+    uint32_t zcull_off;
+    /* gpu_trails = on | off: whether the runtime's GPU trails run (on, the
+       default, 0): a timestamp before and after every dispatch of the
+       game's compute queues, the second behind a wait for the dispatch
+       (the compute trail), and timestamps after every step of an emulated
+       mesh draw (the mesh trail). The stall report reads them. off (1)
+       leaves both out: the game's dispatches then overlap where its own
+       barriers allow, as on its console (Zelda: 84 of 123 dispatches a
+       frame have no barrier of the game's between them). mesh (2) keeps
+       the mesh trail alone: timestamps, no wait (EVT146: where the GPU is
+       when a frame takes seconds). An invalid line sets trails_bad_line;
+       the boot refuses. */
+    uint32_t trails_off;
+    uint32_t trails_bad_line;
+    /* gpu_compute_wait = off | on | alternate | draws (O2N_COMPUTE_WAIT_*): whether
+       a draw, dispatch, mesh draw, event signal or fence that follows
+       compute work on its queue with no game barrier that waited for that
+       work waits for it first (a primitives barrier, the texture and
+       shader caches invalidated). off, the default, sends only the game's
+       barriers, and deko3d lets those dispatches and draws overlap. Zelda
+       (EVT134) draws its final picture right after the dispatch that
+       writes it, with no barrier, about 100 of its dispatches a frame
+       follow others with none, and the picture has stale screen blocks.
+       alternate switches with every frame pacing summary, like
+       gpu_barrier_l2. draws waits only before draws, mesh draws, event
+       signals and fences; dispatches still overlap (EVT135: on, about 80
+       waits a frame between dispatches, took Zelda's frames from about 50
+       to 110 ms). An invalid line sets compute_wait_bad_line; the boot
+       refuses. */
+    uint32_t compute_wait;
+    uint32_t compute_wait_bad_line;
+    /* gpu_cond_wait = off | on | needed | stores (O2N_COND_WAIT_*): whether
+       the
+       first draw or clear under a condition the game set with
+       SetRenderEnableConditional waits for all the work before it (a
+       full barrier), so the two counters the condition compares have
+       landed. off, the default, never waits; on always does (EVT137:
+       about 225 waits a frame in Zelda's temple, frames from about 50 to
+       71 ms); needed waits only when the counters may have been written
+       since the queue's last full wait: a report to them, the game's
+       compute work, a wait on a sync or an event, or more reports than
+       the runtime tracks (EVT139: about 12 waits a frame, but screen blocks
+       still flashed black); stores is needed plus the game's draws whose
+       shaders store to memory (buffers, images, atomics: the hardware
+       header's does-global-store bit), for counters a shader writes.
+       The GPU's front end reads the counters when the
+       render enable command gets there; the reports that write them are
+       written when the work before them finishes. OpenGL drivers for this
+       GPU wait for the query the same way before a conditional render
+       that must wait. An invalid line sets cond_wait_bad_line; the boot
+       refuses. */
+    uint32_t cond_wait;
+    uint32_t cond_wait_bad_line;
+    /* gpu_copy_sync = off | on: whether each run of copies on the copy
+       engine is fenced against the 3D engine (EVT141). deko3d sends texture
+       and buffer copies to the copy engine, which runs beside the 3D and
+       compute work of its channel; the full barriers around a run order
+       the 3D and compute work. on: before the run the 3D engine releases
+       a semaphore once its earlier work is done and the channel waits for
+       it before the copies; after the run the copy engine releases one
+       after its copies and the channel waits for that before the next
+       work. Zelda copies its depth prepass into the colour pass's depth
+       target, and the colour pass tests depth equal: a copy that lands
+       late leaves a range of the target with the last frame's depth
+       (black and mosaic screen blocks while the camera moves). off, the
+       default, keeps the barriers only. An invalid line sets
+       copy_sync_bad_line; the boot refuses. */
+    uint32_t copy_sync;
+    uint32_t copy_sync_bad_line;
+    /* gpu_depth_equal = equal | lequal: the depth test of the game's draws
+       that test depth equal without writing it (EVT143). Zelda draws its
+       colour pass with depth equal against a copy of its depth prepass.
+       Some frames on the console have black edges and patches where the
+       colour pass drew nothing (EVT142's 11:07:38 print; the same view 3 s
+       earlier was whole): fragments whose depth did not come out exactly
+       as the prepass's. lequal tests less or equal instead, so a fragment
+       a little nearer than the prepass's still draws. equal, the default,
+       keeps the game's test. An invalid line sets depth_equal_bad_line;
+       the boot refuses. */
+    uint32_t depth_equal;
+    uint32_t depth_equal_bad_line;
+    /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
+       memory reclaim pass and packing stage as before. Otherwise a packing
+       stage that packs less than 1 MiB turns packing off for that long (but
+       in a pass for a game thread waiting after a failed map), and a pass the
+       graphics service runs before it refuses GPU memory that gives back
+       less than 1 MiB turns the service's passes off for that long: the map
+       is refused at once and the supervisor's passes go on. An invalid line
+       sets backoff_bad_line; the boot refuses. */
+    uint32_t backoff_ms;
+    uint32_t backoff_bad_line;
+    /* gpu_map_headroom_mib = <MiB>, 0..1024, and gpu_map_small_headroom_mib
+       = <MiB>, 0..1024: memory the graphics service leaves free for the
+       game's own heap when it maps lazy memory for the GPU, for any map and
+       for maps of 1 MiB or less. Unset: 128 for both (the runtime's value).
+       An unset small headroom is the other one. gpu_map_headroom_mib also
+       sets map_headroom_mib above. An invalid line sets headroom_bad_line;
+       the boot refuses. */
+    uint32_t headroom_mib;
+    uint32_t small_headroom_mib;
+    bool headroom_set;
+    bool small_headroom_set;
+    uint32_t headroom_bad_line;
+    /* gpu_map_buffer_headroom_mib = <MiB>, 0..1024: 0 (the default) leaves
+       a buffer whose 2 MiB window finds no room reading the stand-in block.
+       Otherwise it gets a GPU block over its 256 KiB grains while that many
+       MiB stay free (256 such blocks at most), after its window's reclaim
+       pass; the block then answers later queries of that buffer without a
+       pass. An invalid line sets buffer_headroom_bad_line; the boot
+       refuses. */
+    uint32_t buffer_headroom_mib;
+    uint32_t buffer_headroom_bad_line;
+    /* gpu_pool_share_kib = <KiB>: 0 (the default) gives every memory pool
+       GPU memory blocks of its own. A power of two from 128 to 4096: a pool
+       of 64 KiB or less in lazy memory gets its range in one block over the
+       aligned window of that size that holds it, shared by the pools there
+       (nvn_dk.c share_range; the block is CPU-cached, the pools' own pages
+       uncached where they ask for it). A window whose lazy memory outside the
+       pool is more than a quarter unmapped is left out. An invalid line sets
+       pool_share_bad_line; the boot refuses. */
+    uint32_t pool_share_kib;
+    uint32_t pool_share_bad_line;
+    /* memory_reserve_mib = <MiB>, 0..256: 0 (the default) keeps no reserve.
+       Otherwise the runtime holds that much memory from the game's first
+       frame and gives it back, in parts, when a lazy chunk, a packed chunk or
+       a GPU map finds no memory (a crash turns into a slowdown); it takes it
+       again when that much is free over the reclaim mark. An invalid line
+       sets reserve_bad_line; the boot refuses. */
+    uint32_t reserve_mib;
+    uint32_t reserve_bad_line;
+    /* gpu_mesh_task_args = on|off (off, the default: meshfix runs between
+       a task dispatch and its mesh dispatch). On: the task shader's last
+       workgroup writes the mesh dispatch's and draw's arguments; it needs a
+       pack whose task shaders were wrapped by tools/shaders/o2n_mesh.py
+       from this change on (an older pack's task-fed draws then draw
+       nothing). gpu_mesh_indexed = on|off (off): mesh shaders of 3 vertices
+       a primitive draw their index words as an index buffer, when the pack
+       has their indexed vertex shader (o2n_meshbuild.py --indexed-vs; others
+       stay unindexed). gpu_mesh_cull = on|off (off, EVT153): after each
+       mesh dispatch a runtime shader drops the primitives with a vertex at
+       an all-zero or not finite position (a vertex the workgroup did not
+       write), which the Switch 1 draws as slivers from the screen's centre
+       (Zelda: the dotted lines its bloom turns into white streaks), and
+       counts them for each mesh shader. gpu_mesh_cond = on|off (off, EVT163;
+       needs gpu_mesh_task_args): a task-fed mesh draw under the game's
+       conditional rendering launches its mesh workgroups only when the
+       condition holds. Without it only the draw itself follows the
+       condition, and a rejected one costs its whole compute work. An
+       invalid line sets mesh_bad_line; the boot refuses. */
+    uint32_t mesh_task_args;
+    uint32_t mesh_indexed;
+    uint32_t mesh_cull;
+    uint32_t mesh_cond;
+    uint32_t mesh_bad_line;
+    /* gpu_black_watch = on|off (off, EVT165): every frame is read back at
+       16x9 in nine places, from the scene's colour pass to the swapchain
+       image, without waiting, and the log names the place that turned dark;
+       each of the game's conditional clears leaves a mark that says whether
+       it ran. gpu_clear_known = off | probe | on (O2N_CLEAR_KNOWN_*; off):
+       a clear under a condition on a flag the same submit already reported 0
+       is known not to run. probe leaves it out but still sends its condition
+       (with gpu_black_watch, its mark tells whether the GPU would have run
+       it); on sends nothing. An invalid line sets watch_bad_line; the boot
+       refuses. */
+#define O2N_CLEAR_KNOWN_OFF 0u
+#define O2N_CLEAR_KNOWN_PROBE 1u
+#define O2N_CLEAR_KNOWN_ON 2u
+    uint32_t black_watch;
+    uint32_t clear_known;
+    uint32_t watch_bad_line;
+    /* gpu_data_invalidate = off | on | alternate (off, EVT165): whether the
+       runtime's own shader cache invalidations (its constant rings, the mesh
+       steps, the waits after compute work) leave the instruction cache alone
+       when no shader code was uploaded since the queue's last full one
+       (O2N_DATA_INVALIDATE_*). The game's barriers stay as they are.
+       alternate switches with every frame pacing summary. An invalid line
+       sets data_invalidate_bad_line; the boot refuses. */
+#define O2N_DATA_INVALIDATE_OFF 0u
+#define O2N_DATA_INVALIDATE_ON 1u
+#define O2N_DATA_INVALIDATE_ALTERNATE 2u
+    uint32_t data_invalidate;
+    uint32_t data_invalidate_bad_line;
+    /* gpu_mesh_batch = off | on | alternate (off, EVT168): the task and mesh
+       workgroups of a stretch of mesh draws run together, ahead of the
+       stretch's draws, with one wait between the steps of all of them
+       instead of three or four for each draw (nvn_dk.c mb_draw;
+       O2N_MESH_BATCH_*). Task-fed draws need gpu_mesh_task_args; an
+       indirect mesh draw runs alone. alternate switches with every frame
+       pacing summary. gpu_mesh_batch_tasks = <key> ... (more lines add to
+       it): the task shaders that launch at most one mesh workgroup for each
+       of their threads, by 16-digit key, O2N_MESH_BATCH_TASKS_MAX at most: a
+       batched draw of one takes ring room for that many instead of for half
+       the ring. An invalid line sets mesh_batch_bad_line; the boot
+       refuses. */
+#define O2N_MESH_BATCH_OFF 0u
+#define O2N_MESH_BATCH_ON 1u
+#define O2N_MESH_BATCH_ALTERNATE 2u
+#define O2N_MESH_BATCH_TASKS_MAX 32u
+    uint32_t mesh_batch;
+    uint32_t mesh_batch_ntasks;
+    uint64_t mesh_batch_tasks[O2N_MESH_BATCH_TASKS_MAX];
+    uint32_t mesh_batch_bad_line;
+    /* gpu_mesh_batch_ind = off | on | alternate (off, WhiteCoreWebUI): with
+       gpu_mesh_batch, indirect mesh draws join the batches too, each taking
+       the ring room of its largest count; their meshfix runs go into a step
+       of their own between the pushes and the tasks (nvn_dk.c mb_draw).
+       O2N_MESH_BATCH_* values. An invalid value sets
+       mesh_batch_ind_bad_line; the boot refuses. */
+    uint32_t mesh_batch_ind;
+    uint32_t mesh_batch_ind_bad_line;
+    /* gpu_mesh_cond_ind = off | on | alternate (off): gpu_mesh_cond for the
+       indirect mesh draws without a task shader. The limit meshfix clamps the
+       game's count with starts at 0 and the real one is pushed under the
+       game's condition, so a rejected draw runs one mesh workgroup and draws
+       nothing instead of all its workgroups (nvn_dk.c mesh_draw, mb_draw).
+       O2N_MESH_BATCH_* values; alternate switches with every frame pacing
+       summary. An invalid value sets mesh_cond_ind_bad_line; the boot
+       refuses. */
+    uint32_t mesh_cond_ind;
+    uint32_t mesh_cond_ind_bad_line;
+    /* gpu_mesh_empty_skip = off | on | alternate (off): an indirect mesh draw
+       without a task shader that has no workgroup to run (its record's count
+       0, or held back by gpu_mesh_cond_ind) still runs one, which runs the
+       whole mesh body. On: meshfix gives that one gpu_mesh_thin's byte 1, so
+       it skips the body (255 workgroup numbers in 256) and writes unused
+       primitives only; modules from before gpu_mesh_thin ignore it
+       (nvn_dk.c MESHFIX_EMPTY). O2N_MESH_BATCH_* values; alternate switches
+       with every frame pacing summary. An invalid value sets
+       mesh_empty_bad_line; the boot refuses. */
+    uint32_t mesh_empty;
+    uint32_t mesh_empty_bad_line;
+    /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
+       texture after nvnTextureInitialize and never flushes is put in the X1's
+       order when a command binds the texture (nvn.c raw_bound). An invalid
+       value sets tex_bind_bad_line; the boot fails. */
+    bool tex_bind;
+    uint32_t tex_bind_bad_line;
+    /* gpu_mesh_hidden = off | on | alternate (off, EVT177): the mesh shaders
+       of gpu_mesh_hidden_shaders = <key> ... (more lines add to it,
+       O2N_MESH_HIDDEN_MAX at most) work out their attributes only for
+       vertices of triangles that may pass the depth test, in draws that test
+       for equal depth and write none (O2N_MESH_HIDDEN_*). They read a copy of
+       the depth buffer made at their pass's first such draw. Needs a pack
+       whose shaders were built with tools/shaders/o2n_meshbuild.py
+       --skip-hidden: others ignore it. alternate switches with every frame
+       pacing summary. An invalid line sets mesh_hidden_bad_line; the boot
+       refuses. */
+#define O2N_MESH_HIDDEN_OFF 0u
+#define O2N_MESH_HIDDEN_ON 1u
+#define O2N_MESH_HIDDEN_ALTERNATE 2u
+#define O2N_MESH_HIDDEN_MAX 32u
+    uint32_t mesh_hidden;
+    uint32_t mesh_hidden_n;
+    uint64_t mesh_hidden_keys[O2N_MESH_HIDDEN_MAX];
+    uint32_t mesh_hidden_bad_line;
+    /* gpu_mesh_light = off | on | alternate (off, EVT178): with gpu_mesh_hidden, its mesh
+       shaders only note the vertices that are seen and work out their light
+       in a second dispatch that has no others in it: the GPU runs 32 threads
+       together, and in one step each group waits for its slowest. Needs a pack
+       whose shaders were built with o2n_meshbuild.py --light-step too: on an
+       older one the second dispatch would run the whole shader again.
+       alternate switches with every frame pacing summary (EVT179). An
+       invalid value sets mesh_light_bad_line; the boot fails. */
+#define O2N_MESH_LIGHT_OFF 0u
+#define O2N_MESH_LIGHT_ON 1u
+#define O2N_MESH_LIGHT_ALTERNATE 2u
+    uint32_t mesh_light;
+    uint32_t mesh_light_bad_line;
+    /* game_mode = console | handheld (console, EVT166): what am's
+       GetOperationMode and GetPerformanceMode answer the game. handheld:
+       always handheld, also when docked, so the game keeps its lighter
+       handheld settings (Zelda's docked fog volumes are five times larger).
+       The runtime's own picture and the clocks still follow the console.
+       With handheld it wins over the settings' console_mode (upstream
+       v0.1.6): am's answers are not rewritten to that mode, the game is told
+       handheld as here. An invalid line sets game_mode_bad_line; the boot
+       refuses. */
+    uint32_t game_handheld;
+    uint32_t game_mode_bad_line;
+    /* gpu_fog_grid = off | 50 to 90 | alternate (off, EVT168): Zelda's fog
+       volumes hold this percentage of the cells the game asked for, each
+       way (nvn_dk.c fog_fill, o2n/foggrid.h): at 70, a third of the cells
+       for the four compute passes that fill them every frame. alternate: 70
+       and the game's own in turns, with the frame pacing summaries
+       (fog_grid_alternate). gpu_queue_times = off | on (off, EVT168): in the
+       timed frames, GPU timestamps on every queue, for what fills each pass
+       and each queue's time (nvn_dk.c qt_log, o2n/queuetimes.h).
+       gpu_flow_half = off | on | quarter (off, EVT171): the five passes that
+       make the velocity of Zelda's low mist run in every other frame, or in
+       one of four (EVT174) (nvn_dk.c, o2n/flowhalf.h): flow_half 1 or 2, the
+       power of two of the frames. An invalid line of any sets
+       queue_bad_line; the boot refuses. */
+#define O2N_FOG_GRID_MIN 50u
+#define O2N_FOG_GRID_MAX 90u
+#define O2N_FOG_GRID_ALTERNATE 70u
+    uint32_t fog_grid;
+    uint32_t fog_grid_alternate;
+    uint32_t queue_times;
+    uint32_t flow_half;
+    /* gpu_fog_light_half = off | on | quarter (off, WhiteCoreWebUI): the light
+       step of the volumetric fog in every other frame, or in one of four
+       (nvn_dk.c, o2n/foglight.h); the frames between keep its grids.
+       fog_light_half 1 or 2, the power of two of the frames; an invalid
+       line sets queue_bad_line. */
+    uint32_t fog_light_half;
+    uint32_t queue_bad_line;
+    /* gpu_draw_timing = off | on (off, EVT168): the Settings app's "Draw
+       timing" from the game's own file. One frame in 150 gets a timestamp
+       and two counters before every draw on the queue that presents, and the
+       frame pacing summary lists the shader pairs and passes that took the
+       most GPU time: ordinary and mesh draws apart, with the vertex and
+       pixel shader runs, and what the draws that began behind a wait took.
+       Those frames run slower. An invalid line sets draw_timing_bad_line;
+       the boot refuses. */
+    uint32_t draw_timing;
+    uint32_t draw_timing_bad_line;
+    /* gpu_light_cap = off | count | <n> | <n> alternate (off, EVT168), n 1
+       to 64: the pixel shaders with Zelda's light loop go through
+       min(lights of the pixel's cluster, a limit) + 1 turns, the limit being
+       word 0x710 of a uniform buffer (its cluster counts and grid in known
+       buffers too). count: each summary logs that limit and one reading of
+       how many lights the clusters hold, nothing is changed. n: the limit is
+       lowered to n on the GPU's timeline for the pass that reads it and put
+       back after it, so a pixel takes at most n clustered lights (the sun's
+       turn stays); lights past it go dark where more than n overlap. A limit
+       the game wrote with a uniform buffer update is left alone until the
+       CPU reads that value too; one written by a copy or a shader is not
+       told apart.
+       alternate switches with every frame pacing summary. An invalid line
+       sets light_cap_bad_line; the boot refuses. */
+#define O2N_LIGHT_CAP_COUNT 0xFFu
+#define O2N_LIGHT_CAP_MAX 64u
+    uint32_t light_cap; /* 0 off, O2N_LIGHT_CAP_COUNT, or n */
+    uint32_t light_cap_alternate;
+    uint32_t light_cap_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange
@@ -750,6 +1299,120 @@ typedef struct {
        sets cached_pools_bad_line; the boot refuses. */
     uint32_t cached_pools;
     uint32_t cached_pools_bad_line;
+    /* gpu_readback_cached = off | on (off, EVT168): a CPU-cached pool that one
+       texture copy of 1 MiB or more fills becomes cached for the CPU once the
+       thread that recorded the copy has seen the queue finish (nvn.c, the
+       readbacks), so the game reads the picture at cache speed. For games
+       that make such a pool for one copy, as Zelda does for the save's
+       picture. No effect with gpu_cached_pools = cached. An invalid line
+       sets readback_cached_bad_line; the boot refuses. */
+    uint32_t readback_cached;
+    uint32_t readback_cached_bad_line;
+    /* gpu_pool_parts = <MiB>, 16..4096: a memory pool over lazy memory of at
+       least this size whose address the game asks for
+       (nvnMemoryPoolGetBufferAddress) gets no GPU memory block over the
+       whole pool, which would map all of its memory at once. Its address is
+       made up, as a shader code pool's is, and what the game uses in it
+       (textures, buffers, the ranges its binds name) gets partial blocks
+       (nvn_priv.h NVN_SHADER_POOL_GPU). One title asks for the address of a
+       202 MiB pool it uses 59 MiB of. 0 (no line): such pools get the
+       whole-pool block. An invalid line sets pool_parts_bad_line; the boot
+       refuses. */
+    uint32_t pool_parts_mib;
+    uint32_t pool_parts_bad_line;
+    /* memory_pack = on | off | own: whether lazy memory keeps cold 64 KiB chunks
+       LZ4-packed when the process runs short (src/runtime/pack.c). 1: off.
+       One title crashed in the same code in three runs while packing was
+       active; packing was not the cause (EVT62 to EVT65: the per-core data
+       of threads folded onto two cores). An invalid line sets
+       memory_pack_bad_line; the boot refuses. */
+    uint32_t memory_pack_off;
+    /* memory_pack = own: only the memory the game maps itself is packed,
+       never the lazy heap. 1: own only. */
+    uint32_t memory_pack_own;
+    /* A valid memory_pack line was read (any value): the profile chose the
+       LZ4 packing's state itself (o2n_memory_packer). */
+    bool memory_pack_line;
+    uint32_t memory_pack_bad_line;
+    /* memory_pack_steady = <MiB>, 0..1024 (0, EVT167): below this much free,
+       packing goes on between the reclaim passes while it finds cold chunks,
+       instead of one stage every 2 s, so a scene that loads finds more free
+       memory (src/runtime/reclaim.c pack_steady). An invalid line sets
+       memory_pack_steady_bad_line; the boot refuses. */
+    uint32_t memory_pack_steady_mib;
+    uint32_t memory_pack_steady_bad_line;
+    /* memory_pack_card = <MiB>, 0 or 64..1024 (0, EVT168): the packed chunks are
+       written to a file of that size on the SD card while the game plays, and
+       their memory is had back at once when little is free (o2n/packcard.h).
+       memory_pack_burst = on|off|urgent|auto (off, EVT168): while the free memory
+       falls fast, a map found none, or less than 96 MiB is free, packing goes
+       on without rests, with shorter ages (src/runtime/reclaim.c pack_burst);
+       urgent (2): only while the free memory falls fast or a map found none;
+       auto (3): as urgent, and for less than 96 MiB free alone by what
+       packing cost lately (o2n/packpolicy.h).
+       memory_oom_wait = <seconds>, 0..120 (0, EVT168): how long a thread that
+       finds no memory waits for the runtime to give some back, outside the
+       exception (o2n/commit.h oom_aside); 0: 2 s, in it, as before. An invalid
+       line of the three sets memory_warp_bad_line; the boot refuses. */
+    uint32_t memory_pack_card_mib;
+    /* memory_pack_card_below = <MiB>, 0 or 96..1024 (0, EVT175): in play that file
+       is written only while less than that is free; a scene that loads goes by
+       the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
+       invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_below_mib;
+    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (128):
+       a write of that file goes in pieces of this size, and before each piece
+       it waits for the SD card's reads (o2n/cardq.h o2n_cardq_pause). 0: one
+       write, as before. An invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_piece_kib;
+    /* memory_pack_card_layout = log|scatter (log, EVT220): where the store's
+       pages go in that file: one after the other at a write head, the writes
+       of pages from all over the store in one run (o2n/cardlog.h), or each at
+       its own offset, as up to EVT219. memory_pack_card_read = page|blob
+       (blob): page: a chunk on the card comes back with its whole pages, which stay
+       in memory (copies on the card too) for the chunks next to it while 16
+       MiB are free besides, or alone. memory_pack_card_readahead = <pages>,
+       0..15 (0): with page, that many more pages next to those in the store
+       and in the file come in the same read. memory_pack_card_warm = on|off
+       (on): chunks that came back within 30 s of their last packing go to
+       store pages of their own, which go to the card, and out of memory, after
+       all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
+    bool memory_pack_card_warm;
+    /* memory_pack_windows = on|off (off, after EVT220): a GPU window block (2
+       MiB of an NVN pool the CPU fills, shared by the textures in it) goes
+       some 300 presents after its last texture, unless a buffer or game
+       address was handed out in it, and packing may then take the memory no
+       other block maps, until a block is made there again (nvn_dk.c win_reap,
+       o2n/winrel.h). Only with the LZ4 packing of the lazy heap. An invalid
+       line sets memory_warp_bad_line. */
+    bool memory_pack_windows;
+    /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
+       (5000): the log's lines gather in memory and go to the card in one write
+       every log_write_ms (at once with 64 KiB waiting), with an fsync every
+       log_sync_ms; a stop, a crash, a watchdog and HOME write and fsync at
+       once (o2n/logflush.h). log_write_ms 0: each supervisor round, with an
+       fsync, as up to EVT218; log_sync_ms 0: an fsync after each write. An
+       invalid line sets log_bad_line; the boot refuses. */
+    uint32_t log_write_ms, log_sync_ms, log_bad_line;
+    uint32_t memory_pack_burst;
+    uint32_t memory_oom_wait_s;
+    uint32_t memory_warp_bad_line;
+    /* memory_game_budget_mib = <MiB>, 0 or 512..16384 (0, EVT173): the free
+       memory the game is told of is at most this less what it maps itself
+       (o2n/membudget.h), so that it drops what it no longer uses before the
+       real memory is gone. An invalid line sets memory_budget_bad_line; the
+       boot refuses. */
+    uint32_t memory_budget_mib;
+    uint32_t memory_budget_bad_line;
+    /* memory_used_trim_mib = <MiB>, 0..64 (0, EVT182): the used and total memory
+       the game is told of with lazy memory (GetInfo 6, 7, 21, 22) are that much
+       lower, so the runtime's own growth does not count as the game's. Zelda
+       stops at boot once the used memory it is told passes about 250 MiB, and
+       upstream 0.1.5's runtime holds 7 MiB more than before. An invalid line sets
+       memory_used_trim_bad_line; the boot refuses. */
+    uint32_t memory_used_trim_mib;
+    uint32_t memory_used_trim_bad_line;
     /* gpu_uncached_pools = uncached | cached: how the GPU maps the game's
        GPU-uncached memory pools (O2N_CACHED_POOLS_*). Uncached (the default)
        maps them past the GPU's L2 cache, as asked; cached maps them through
@@ -809,12 +1472,23 @@ typedef struct {
     uint32_t bisect_n;
     uint32_t bisect_ms;
     uint32_t bisect_bad_line;
-    /* gpu_skip = <key> ... (lines add up, at most 64 keys): a diagnostic
-       that leaves out every draw and dispatch with a listed shader. A bad
-       line sets skip_bad_line; the boot refuses. */
+    /* gpu_skip = [@<option>] <key> ... (lines add up, at most 64 keys in
+       all): a diagnostic that leaves out every draw and dispatch with a
+       listed shader. With "@<option>" (declared above) the line's keys are
+       left out only while that option is on (skip_opt: its index + 1, 0 for
+       always). A bad line sets skip_bad_line; the boot refuses. */
     uint64_t skip[64];
+    uint8_t skip_opt[64];
     uint32_t skip_n;
     uint32_t skip_bad_line;
+    /* gpu_mesh_thin = <n> <key> ... (lines add up, at most 64 keys; n from 2
+       to 255): the listed mesh shaders draw one of every n of their mesh
+       workgroups (o2n/gfx.h o2n_nvn_set_mesh_thin). A bad line sets
+       mesh_thin_bad_line; the boot refuses. */
+    uint64_t mesh_thin[64];
+    uint8_t mesh_thin_by[64];
+    uint32_t mesh_thin_n;
+    uint32_t mesh_thin_bad_line;
     /* gpu_marks = on | off: a diagnostic GPU timestamp before each draw and
        dispatch, named in GPU fault reports. A bad value sets
        marks_bad_line; the boot refuses. */
@@ -973,10 +1647,11 @@ typedef struct {
        serialize_bad_line; the boot refuses. */
     uint32_t serialize;
     uint32_t serialize_bad_line;
-    /* gpu_zcull = all | main | off (a diagnostic): which of the game's
-       queues get a zcull context (0 all, as deko3d makes them; 1 the first
-       queue only; 2 none). Zcull only skips work a depth test would drop.
-       A bad value sets zcull_bad_line; the boot refuses. */
+    /* gpu_zcull = all | main | off (a diagnostic; on is all, see zcull_off
+       above): which of the game's queues get a zcull context (0 all, as
+       deko3d makes them; 1 the first queue only; 2 none). Zcull only skips
+       work a depth test would drop. A bad value sets zcull_bad_line; the
+       boot refuses. */
     uint32_t zcull;
     uint32_t zcull_bad_line;
     /* gpu_target_barrier = on | off | alternate (O2N_TARGET_BARRIER_*; on,
@@ -986,6 +1661,16 @@ typedef struct {
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    /* gpu_skip_shadow = off | on | <size> ... (off, the default, is 0): every
+       draw and mesh draw into a depth-only render target that is square is
+       left out, if it is 512 pixels or more on a side (on, 1) or one of the
+       sizes given (2; skip_shadow_size, up to 4, 64 to 8192), a shadow map
+       (nvn_dk.c OP_RENDER_TARGETS). A bad value sets skip_shadow_bad_line;
+       the boot refuses. */
+    uint32_t skip_shadow;
+    uint32_t skip_shadow_sizes;
+    uint16_t skip_shadow_size[4];
+    uint32_t skip_shadow_bad_line;
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of
@@ -1079,6 +1764,24 @@ typedef struct {
     uint32_t scene_gpu_time_bad_line;
     uint16_t scene_gpu_over, scene_gpu_under, scene_gpu_hold; /* per mille; 0: no hold */
     uint8_t scene_gpu_over_n, scene_gpu_under_n;
+    /* cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]:
+       an instruction that runs once a frame for each environment map the
+       game is making, after it read how many more faces to draw now into
+       w<a> (w0..w15) and the faces drawn so far into w<b>; w<c> is the map's
+       place in the list, rising from 0, and x<d> the list's address (these
+       three 0..28; o2n/cubefaces.h).
+       gpu_probe_every = <n> [alternate]: 1 to O2N_CUBE_EVERY_MAX (1: every
+       frame, as the game does it, and no hook). Above 1 the game draws such
+       a face only in every n-th frame; alternate turns that off and on with
+       the frame pacing summaries. It needs the cube_faces line. An invalid
+       or second cube_faces line, an invalid gpu_probe_every, or one above 1
+       without the hook, sets cube_faces_bad_line; the boot refuses. */
+    O2nPatch cube_faces;
+    uint8_t cube_faces_reg[4]; /* more, done, place, list */
+    bool has_cube_faces;
+    uint32_t cube_every; /* 0 (no line) and 1: as the game does it */
+    bool cube_alternate;
+    uint32_t cube_faces_bad_line;
     O2nPeekCond probe_if[O2N_PROBE_MAX];
     uint32_t probe_if_count;
     uint32_t probe_if_bad_line;
@@ -1166,6 +1869,17 @@ typedef struct {
 
 /* False if the file is missing or has no valid title_id. */
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
+/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
+   letters, digits and '-', starting with a letter, at most 7 bytes. */
+bool o2n_language_valid(const char *v);
+/* The language the game is told: settings.ini's when it is set
+   (cfg->language_set: its code, or "" for console), else game.ini's
+   (gi->language), else "" (the console's own answer). The same before and
+   after o2n_config_game_defaults, which copies game.ini's into a cfg that
+   has none set: a set code equal to game.ini's counts as game.ini's. *from
+   (may be NULL): O2N_SETTINGS_NAME, O2N_GAME_INFO_NAME or NULL for the
+   console. gi or cfg may be NULL. */
+const char *o2n_language(const O2nGameInfo *gi, const O2nConfig *cfg, const char **from);
 /* Whether option k (0-based index into gi->option) is on: the player's
    choice in cfg if there is one (*chosen = true), else the default. For a
    member of a group, a choice for any member decides: the first member
@@ -1239,6 +1953,46 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
    generation's network, or the card does), else off. The network is
    optional: a game without it starts with frame generation off. */
 uint32_t o2n_config_framegen(const O2nConfig *cfg, bool network);
+/* Section edits (the settings app): sets mode's
+   section from view, a full set of settings for that mode: each per-mode
+   key whose value differs from what mode falls back to (the settings of
+   o2n_mode_parent; the base for handheld and docked) is stored, the others
+   are dropped (the fallback then decides), and so are option choices (per
+   option, or per group) that give what the fallback gives: with gi, by what is on
+   (o2n_option_on, the upscale group excluded: upscaling decides it);
+   without, by the choice lines themselves. False when the section has no
+   room for the option choices. */
+bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
+                           const O2nConfig *view);
+/* Whether option k's choice can change while the game runs: no member of
+   its group (or k alone) has a patch, a shader swap, a shader_depth_off
+   line, a gpu_max_anisotropy line or a scene_fxaa line, whose effects are
+   set at boot (code words, shaders as loaded, samplers, the upscaler's
+   set-up); gpu_skip lines switch live (src/runtime/modeprof.c). */
+bool o2n_option_live(const O2nGameInfo *gi, uint32_t k);
+/* The one packer of cold lazy memory a run has: the LZ4 packing
+   (src/runtime/pack.c, memory_pack) and RAM compression (src/runtime/zram.c,
+   ram_compression) both take chunks of the lazy heap and bring them back in
+   the commit exception, so they never run together.
+   - The profile asks for the packing when it has a memory_pack line that is
+     on or own, or any of memory_pack_steady, memory_pack_card,
+     memory_pack_card_below, memory_pack_burst, memory_oom_wait (the switches
+     that drive the packing and its path through the exception): then
+     O2N_PACKER_LZ4, and RAM compression is off for that run whatever
+     cfg->ram_compression says (logged once; settings.ini keeps its value).
+     memory_pack = off with one of the others: O2N_PACKER_NONE.
+   - Otherwise, with cfg->ram_compression on: O2N_PACKER_ZRAM.
+   - Otherwise: O2N_PACKER_NONE. The LZ4 packing takes only games whose
+     profile asks for it, so the others keep upstream's heap (code-memory
+     aliases and pinned-fault helpers, which the LZ4 path turns off).
+   *why (may be NULL): the key that decided, for the log. Only the game's
+   boot calls this, after o2n_config_game_defaults. */
+typedef enum {
+    O2N_PACKER_NONE = 0,
+    O2N_PACKER_LZ4 = 1,  /* memory_pack: src/runtime/pack.c */
+    O2N_PACKER_ZRAM = 2, /* ram_compression: src/runtime/zram.c */
+} O2nPacker;
+O2nPacker o2n_memory_packer(const O2nConfig *cfg, const O2nGameInfo *gi, const char **why);
 /* Reset all settings: deletes the settings file at path (a game without one
    starts with the defaults, as after a fresh install, and follows its
    profile's defaults when they change), then sets cfg to what loading would

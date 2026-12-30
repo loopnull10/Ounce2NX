@@ -1,6 +1,6 @@
 """Builds a shader pack (include/o2n/nvn_pack.h) from translated shaders.
 
-usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
+usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--gfx-scratch-max N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
        python3 -I tools/host/o2n_shpack.py --sbuf-table <out.sbuf> <pack> <meta dir> [...]
        python3 -I tools/host/o2n_shpack.py --compress <pack> <out.pack>
 
@@ -33,6 +33,14 @@ them as they are; every option here reads both. --compress writes such a pack
 again as a compressed one, its later parts in the same file while they fit
 in one, and leaves it as it is.
 
+--gfx-scratch-max N (per warp, e.g. 0xe000): the headers say at most N for
+the graphics modules, so the first queue reserves no more than that, and the
+runtime refuses at load any graphics module that needs more. Every 0x1000 per
+warp is 1 MiB that the runtime holds before the game asks how much memory it
+has: Ocarina of Time sizes its heap from that answer and stops at boot when
+the heap comes out 8 MiB smaller than with 0xe000 (EVT114: six agl pixel
+shaders that need 0x10000, which the game had not asked for).
+
 A pack larger than --part-mib (default 3584: below FAT32's 4 GiB file limit
 and the format's 32-bit offsets) is written as several parts, each a complete
 pack of consecutive keys: <out>, then <out without .pack>.1.pack, .2.pack, and
@@ -47,7 +55,9 @@ Binding rules (resource file -> pack):
             reads, stored as it is. The runtime maps it: banks 3 and up are
             the game's uniform buffer slots (bank - 3), bank 1 the shader's
             own constants (the c1 segment of its code), bank 0 the driver's,
-            bank 2 its texture handle tables.
+            bank 2 its texture handle tables, bank 24 the NVN2 push
+            constants (stored since EVT117: dropped before, and the
+            upscaling passes of Ocarina of Time read no constants).
   sbufs     {binding, slot, cb_slot, cb_offset}: the translator's slot only
             numbers a shader's storage buffers in order of first use; the
             game's slot is where the buffer's descriptor (16 bytes) is in
@@ -55,9 +65,9 @@ Binding rules (resource file -> pack):
             graphics stage s (vertex 0, tess control 1, tess evaluation 2,
             geometry 3, fragment 4). The pack stores the game's slot.
             Inferred from the game's shaders and binds.
-            cb_slot 255 (the translator's sentinel) offsets 0, 1, 2: raw
-            global memory's pool table, write log and window, stored as
-            slots 0x80, 0x81, 0x82; the runtime binds its own buffers there.
+            cb_slot 255 (the translator's sentinel) offsets 0 to 3: raw
+            global memory's pool table, write log and two windows, stored
+            as slots 0x80 to 0x83; the runtime binds its own buffers there.
   textures  {binding, handle, array, cbuf_slot}: handle is a word offset into
             the driver constant buffer; combined texture slot r is at byte
             0x20 + 8r. Bindless textures (cbuf_slot >= 0) are not bound.
@@ -102,6 +112,8 @@ DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
 MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
 TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
 PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
+PACK_MESH = 0x02  # O2N_PACK_MESH: a mesh shader's compute form (tools/shaders/o2n_mesh.py), "mesh_words" in its file
+PACK_TASK = 0x04  # O2N_PACK_TASK: a task shader's compute form (tools/shaders/o2n_mesh.py wrap_task), "task" in its file
 # src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
 # graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
 # aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
@@ -151,9 +163,10 @@ def slot_of(handle, base, limit):
 
 # Uniform pairs name the hardware constant bank (include/o2n/nvn_pack.h): 0 the
 # driver's, 1 the shader's own constants, 2 the driver's texture handle tables,
-# 3 + s the game's uniform slot s < 16, 24 the NVN2 push constants.
+# 3 + s the game's uniform slot s < 16, and 24 the NVN2 push constants
+# (O2N_PACK_CBUF_PUSH: the translator maps a compute shader's push words there).
 CBUF_BANKS = 3 + 16
-CBUF_PUSH = 24  # NVN2 push constants (include/o2n/nvn_pack.h O2N_PACK_CBUF_PUSH)
+CBUF_PUSH = 24
 
 
 def buffers(lst):
@@ -170,7 +183,12 @@ SBUF_BASE = {"vs": 68, "hs": 132, "ds": 196, "gs": 260, "ps": 324, "cs": 196}  #
 # buffer r, bound as storage (include/o2n/nvn_pack.h O2N_PACK_SBUF_FROM_UBO).
 UBO_TABLE_CS = 132
 SBUF_FROM_UBO = 0x40
-SBUF_RAW = 0x80  # + cb_offset of a cb_slot 255 entry (include/o2n/nvn_pack.h O2N_PACK_SBUF_POOLS)
+# Storage slots 0x80 + cb_offset of a cb_slot 255 entry (include/o2n/nvn_pack.h): 0 the
+# memory pool table (O2N_PACK_SBUF_POOLS, also _GLOBAL_MAP), 1 its write log (_POOL_LOG,
+# also _GLOBAL_LOG), 2 and 3 the raw windows (_RAW, _RAW2).
+SBUF_RAW = 0x80
+SBUF_GLOBAL_MAP = SBUF_RAW + 0
+SBUF_GLOBAL_LOG = SBUF_RAW + 1
 SBUF_MAGIC = b"O2NSBUF1"
 
 
@@ -196,6 +214,8 @@ def storage(stage, lst):
     ok = []
     for b in lst:
         s = sbuf_slot(stage, b)
+        if s in (SBUF_GLOBAL_MAP, SBUF_GLOBAL_LOG) and not 0 <= b.get("binding", -1) < MAX_BUF:
+            raise ValueError("raw global-memory binding exceeds the Switch 1 storage-buffer limit")
         if s is not None and 0 <= b.get("binding", -1) < MAX_BUF:
             ok.append((b["binding"], s))
     return ok, len(lst) - len(ok)
@@ -255,7 +275,15 @@ def entry(meta, dksh):
             continue
         im.append((t["binding"], s))
     flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
-    hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
+    words = 0
+    if meta.get("mesh"):
+        words = int(meta["mesh_words"])
+        if not 0 < words < 256:
+            raise ValueError("a mesh shader's vertex of %d words" % words)
+        flags |= PACK_MESH
+    if meta.get("task"):
+        flags |= PACK_TASK
+    hdr =struct.pack("<8B", st, len(cb), len(tx), len(im), len(sb), flags, len(c2), words)
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
     body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
     body += b"\0" * (-len(body) % 8)
@@ -281,9 +309,14 @@ def part_name(out, n):
     return "%s.%d.pack" % (base, n)
 
 
+GFX_SCRATCH_MAX = None  # --gfx-scratch-max
+
+
 def gfx_scratch(shaders):
-    """The most scratch per warp any graphics module among them needs."""
-    return max([s.scratch for s in shaders if s.stage != "cs"] or [0])
+    """The most scratch per warp any graphics module among them needs, at
+    most --gfx-scratch-max: what a pack's header says."""
+    need = max([s.scratch for s in shaders if s.stage != "cs"] or [0])
+    return need if GFX_SCRATCH_MAX is None else min(need, GFX_SCRATCH_MAX)
 
 
 def queue_scratch(gfx):
@@ -788,7 +821,8 @@ def main():
     part_bytes = PART_BYTES
     base = None
     fix_mode = False
-    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"]):
+    global GFX_SCRATCH_MAX
+    while args[:1] in (["--part-mib"], ["--gfx-scratch-max"], ["--base"], ["--fix-pack"]):
         if args[0] == "--fix-pack":
             fix_mode, args = True, args[1:]
             continue
@@ -796,6 +830,8 @@ def main():
             break
         if args[0] == "--part-mib":
             part_bytes = int(args[1]) << 20
+        elif args[0] == "--gfx-scratch-max":
+            GFX_SCRATCH_MAX = int(args[1], 0)
         else:
             base = args[1]
         args = args[2:]

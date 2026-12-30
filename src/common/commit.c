@@ -84,6 +84,12 @@ bool o2n_commit_mapped(const O2nCommit *c, uint64_t addr)
     return o2n_commit_inside(c, addr) && bit_set(c, (addr - c->base) >> c->shift);
 }
 
+static bool packed_set(const O2nCommit *c, uint64_t idx)
+{
+    const uint64_t *b = c->packed ? __atomic_load_n(c->packed, __ATOMIC_ACQUIRE) : NULL;
+    return b && ((__atomic_load_n(&b[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1);
+}
+
 static uint32_t zrec(const O2nCommit *c, uint64_t idx)
 {
     return c->zrec ? __atomic_load_n(&c->zrec[idx], __ATOMIC_ACQUIRE) : 0;
@@ -176,6 +182,14 @@ static uint32_t range_chunk(O2nCommit *c, uint64_t idx)
             mark_hole(c, idx);
         }
         __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
+        return rc;
+    }
+    if (packed_set(c, idx) && c->restore) {
+        /* Packed: its data comes back (marked mapped there). */
+        uint32_t rc = c->restore(chunk);
+        if (!rc) {
+            __atomic_fetch_add(&c->pre, 1, __ATOMIC_RELAXED);
+        }
         return rc;
     }
     uint32_t rc = c->map(chunk, 1ULL << c->shift);
@@ -441,6 +455,36 @@ void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommit
     __atomic_fetch_add(&c->dropped, out->dropped, __ATOMIC_RELAXED);
 }
 
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap)
+{
+    uint64_t chunk = 1ULL << c->shift;
+    if (!size || ((addr | size) & (O2N_COMMIT_PAGE - 1)) || addr + size < addr ||
+        !o2n_commit_inside(c, addr) || !o2n_commit_inside(c, addr + size - 1) ||
+        ((addr - c->base) >> c->shift) != ((addr + size - 1 - c->base) >> c->shift)) {
+        return 1;
+    }
+    if (size == chunk) {
+        return o2n_commit_drop(c, addr, unmap);
+    }
+    if (!c->holes) {
+        return 1;
+    }
+    uint64_t idx = (addr - c->base) >> c->shift;
+    if (!bit_set(c, idx)) {
+        return 0;
+    }
+    if (zrec(c, idx)) {
+        return 1;
+    }
+    mark_hole(c, idx);
+    uint32_t rc = unmap(addr, size);
+    if (rc) {
+        return rc;
+    }
+    mark_hole(c, idx);
+    return 0;
+}
+
 int32_t o2n_commit_zero_runs(const O2nCommit *c, uint64_t addr, uint32_t min_pages,
                              O2nAllZeroFn all_zero, O2nCommitRunFn cb, void *ctx)
 {
@@ -607,7 +651,20 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
     uint64_t run = 0, skipped = 0;
     bool in_run = false;
     for (uint64_t p = lo; p < hi; p += chunk) {
-        if (bit_set(c, (p - c->base) >> c->shift)) {
+        uint64_t idx = (p - c->base) >> c->shift;
+        /* Packed (o2n/pack.h): filled like a mapped chunk. The touch brings
+           it back through the exception entry, which keeps the game's
+           registers; dropping it from here ran the pack code on the game's
+           thread inside its memset, where FP/SIMD registers may be live
+           (runs 45 to 48: the game's logic froze in the menu right after
+           such drops, frames and sound going on). */
+        /* Mapped, packed, then mapped again: a chunk goes from mapped to
+           packed in a pause of the game (its packed bit is set first) and
+           back in a restore (mapped is set first), and either may come
+           between two of these reads. Up to EVT166 packed was read before
+           mapped: a chunk packed in between read as neither, so its fill
+           was left out and its old data came back later. */
+        if (bit_set(c, idx) || packed_set(c, idx) || bit_set(c, idx)) {
             if (!in_run) {
                 run = p;
                 in_run = true;
@@ -781,4 +838,12 @@ uint32_t o2n_commit_window_pcs(O2nCommit *c, O2nCommitPc *out, uint32_t n, uint6
     }
     c->other_seen = po;
     return got;
+}
+
+void o2n_commit_set_pack(O2nCommit *c, uint64_t **packed, uint32_t (*restore)(uint64_t chunk),
+                         void (*discard)(uint64_t chunk))
+{
+    c->restore = restore;
+    c->discard = discard;
+    __atomic_store_n(&c->packed, packed, __ATOMIC_RELEASE);
 }

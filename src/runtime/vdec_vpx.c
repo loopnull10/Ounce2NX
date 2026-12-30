@@ -154,7 +154,26 @@ static void codec_close(uint32_t k)
 static bool codec_open(VdDec *d, uint32_t k)
 {
     const char *name = k_codec[d->codec];
-    vpx_codec_dec_cfg_t cfg = {.threads = O2N_VPX_THREADS, .w = d->w, .h = d->h};
+    /* libvpx's threads count against the application's 96, which a Switch 2
+       game may nearly fill: only what is free beyond a margin of 2 for the
+       game. 1 decodes on the worker alone. */
+    int threads = g_o2n_vpx_threads;
+    {
+        u64 lim = 0;
+        s64 cur = 0, max = 0;
+        if (R_SUCCEEDED(svcGetInfo(&lim, InfoType_ResourceLimit, INVALID_HANDLE, 0)) && lim) {
+            svcGetResourceLimitCurrentValue(&cur, (Handle)lim, LimitableResource_Threads);
+            svcGetResourceLimitLimitValue(&max, (Handle)lim, LimitableResource_Threads);
+            svcCloseHandle((Handle)lim);
+            s64 spare = max - cur - 2;
+            if (spare < threads - 1) {
+                threads = spare > 0 ? (int)spare + 1 : 1;
+                O2N_INFO("vdec: %ld of %ld threads in use: libvpx gets %d thread(s), not %d",
+                         (long)cur, (long)max, threads, g_o2n_vpx_threads);
+            }
+        }
+    }
+    vpx_codec_dec_cfg_t cfg = {.threads = (unsigned)threads, .w = d->w, .h = d->h};
     vpx_codec_iface_t *iface = d->codec == VD_VP8 ? vpx_codec_vp8_dx() : vpx_codec_vp9_dx();
     vpx_codec_err_t e = vpx_codec_dec_init(&g_vpx[k], iface, &cfg, 0);
     if (e) {
@@ -177,7 +196,7 @@ static bool codec_open(VdDec *d, uint32_t k)
     }
     g_vpx_on[k] = true;
     O2N_INFO("vdec: decoder %u: libvpx %s, %s decoder, %d threads", d->key & 0xff,
-             vpx_codec_version_str(), name, O2N_VPX_THREADS);
+             vpx_codec_version_str(), name, threads);
     return true;
 }
 
@@ -439,6 +458,21 @@ bool vd_worker_start(void)
     return true;
 }
 
+void o2n_vdec_defer(void)
+{
+    __atomic_store_n(&g_vd.worker_want, 1, __ATOMIC_RELEASE);
+    O2N_INFO("vdec: the decoder worker starts when the game first opens a decoder");
+}
+
+void o2n_vdec_tick(void)
+{
+    if (__atomic_load_n(&g_vd.worker_want, __ATOMIC_ACQUIRE) != 2) {
+        return;
+    }
+    o2n_vdec_start();
+    __atomic_store_n(&g_vd.worker_want, 3, __ATOMIC_RELEASE);
+}
+
 bool o2n_vdec_start(void)
 {
     uint8_t *scratch = malloc(O2N_YUV_SELFTEST_BYTES);
@@ -452,7 +486,7 @@ bool o2n_vdec_start(void)
     if (ok) {
         O2N_INFO("vdec: nn::codec decoder worker up (priority 0x%x, cores 0x%x, %d libvpx "
                  "threads); picture conversion self-test %s",
-                 WORKER_PRIO, WORKER_CORES, O2N_VPX_THREADS, bad ? "FAILED" : "ok");
+                 WORKER_PRIO, WORKER_CORES, g_o2n_vpx_threads, bad ? "FAILED" : "ok");
     }
     return ok;
 }

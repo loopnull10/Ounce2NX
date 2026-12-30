@@ -2,6 +2,21 @@
 
 What each release fixes, adds, improves or removes.
 
+## Unreleased
+
+Merged from [arthur-moebios/Ounce2NX](https://github.com/arthur-moebios/Ounce2NX),
+which was made and tested on 0.1.6.1. On 0.1.7.1 this has not run on a
+console yet.
+
+### New
+
+- Zelda: Ocarina of Time (experimental): the fork's profile and the runtime
+  work behind it, such as mesh shaders, memory packing to the SD card and
+  settings per console mode.
+- Mario Kart World (experimental, not playable yet): the fork's offline
+  profile for the base game 1.0.0 and update 1.8.0, with a packed RomFS for
+  its 206,000 files.
+
 ## 0.1.7.1
 
 Donkey Kong Bananza: make the menu pictures again with this version, then

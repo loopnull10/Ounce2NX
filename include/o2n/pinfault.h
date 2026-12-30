@@ -17,18 +17,18 @@
  * called through o2n_heap_map_tramp): the pinned thread spins without SVCs
  * until a helper has mapped the chunk (or brought a compressed one back, or
  * shown one on probation again), then returns from the exception, which a
- * pinned thread may. The helpers (cores 0, 1 and 3) poll for work every
- * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s for the helper, holding
- * the exception entry meanwhile, then takes the crash path; a fault the
- * helpers cannot handle (outside the lazy heap, or the map failed) is logged
- * by a helper first, since the crash path's own SVCs are refused to a pinned
- * thread. For a map that must wait for memory the helper waits as long as a
- * thread stays in the entry (O2N_COMMIT_OOM_VISIT, o2n/commit.h) and then
- * lets the pinned one fault again. The kernel runs no other thread of the
- * process on the pinned thread's core, so the helper takes the supervisor,
- * which makes the memory, to its own core meanwhile. The supervisor's pass
- * can still block pausing the pinned thread; what it compresses before that
- * needs no pause.
+ * pinned thread may. The helpers (cores 0, 1 and 3; with runtime_threads =
+ * lean one, on any core) poll for work every O2N_PIN_POLL_NS. The pinned
+ * thread waits up to 3 s for the helper, holding the exception entry
+ * meanwhile, then takes the crash path; a fault the helpers cannot handle
+ * (outside the lazy heap, or the map failed) is logged by a helper first,
+ * since the crash path's own SVCs are refused to a pinned thread. For a map
+ * that must wait for memory the helper waits as long as a thread stays in
+ * the entry (O2N_COMMIT_OOM_VISIT, o2n/commit.h) and then lets the pinned
+ * one fault again. The kernel runs no other thread of the process on the
+ * pinned thread's core, so the helper takes the supervisor, which makes the
+ * memory, to its own core meanwhile. The supervisor's pass can still block
+ * pausing the pinned thread; what it compresses before that needs no pause.
  */
 
 #include <stdbool.h>
@@ -38,9 +38,10 @@
 #define O2N_PIN_HELPERS 3
 
 /* Launcher thread, after lazy memory is up: starts the helpers (cores 0, 1
-   and 3). Returns false (logged) if it cannot; such faults then end the
-   process. */
-bool o2n_pin_start(void);
+   and 3), or with one a single helper on any core (game.ini
+   runtime_threads = lean). Returns false (logged) if it cannot; such faults
+   then end the process. */
+bool o2n_pin_start(bool one);
 
 /* Supervisor, once a round: true when a helper took it to another core and
    no helper waits any more, so that it sets its own cores again. */

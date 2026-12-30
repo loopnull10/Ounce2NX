@@ -13,9 +13,34 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Donkey Kong Bananza (experimental)
 - Mewgenics
+- Zelda: Ocarina of Time (experimental, [see below](#zelda-ocarina-of-time-and-mario-kart-world))
+- Mario Kart World (experimental, not playable yet, [see below](#zelda-ocarina-of-time-and-mario-kart-world))
 
 To hide experimental games in the desktop app, turn off **Settings** >
 **Show experimental games**.
+
+## Zelda: Ocarina of Time and Mario Kart World
+
+These two profiles, and the runtime work they need, come from
+[arthur-moebios/Ounce2NX](https://github.com/arthur-moebios/Ounce2NX) (MIT).
+Its Mario Kart World work builds on
+[kbdfh98uv/Ounce2NX-MKW](https://github.com/kbdfh98uv/Ounce2NX-MKW) (MIT).
+Both were made and tested on Ounce2NX 0.1.6.1. Here they are merged onto
+0.1.7.1: that combination has not run on a console yet. The fork's own state,
+as its authors tested it, is on the branch `claude/zelda-mkw-fork-0.1.6.1`.
+
+- **Zelda: Ocarina of Time** (`games/oot-test`, update 131072). The fork's
+  last status (2026-12-22, a Switch 1 "Mariko" in handheld mode): the game
+  boots, plays, saves and holds over long sessions. With the grass, plants,
+  tree leaves and distant trees off and a 512x288 floor it holds about
+  20 fps; heavier places such as Lake Hylia are slower, and the game's
+  memory does not fit in 4 GB, so it hitches while memory is packed to the SD
+  card. It is research with heavy cuts, not a faithful copy of the game.
+  [Its page](games/oot-test/README.md) and
+  [the record, test by test](games/oot-test/PROGRESS.md).
+- **Mario Kart World** (`games/mario-kart-world`, the base game 1.0.0 or
+  update 1.8.0, offline only). Not playable yet: no console run has reached a
+  race. [Its page](games/mario-kart-world/README.md).
 
 ## What you need
 
@@ -90,6 +115,9 @@ in [docs/usage.md](docs/usage.md).
 - [docs/usage.md](docs/usage.md): the command line tools
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
+- [docs/engine-switches.md](docs/engine-switches.md): GPU and memory
+  switches for a profile
+- [docs/romfs.md](docs/romfs.md): preparing a large game's RomFS
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 
@@ -110,6 +138,39 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
 
 ## Credits
 
+- [traumzip](https://github.com/traumzip): Ounce2NX itself, which this
+  fork builds on; the Zelda port also takes the shader packs' unbuffered
+  reads and the log's larger buffer from 0.1.4
+  ([5afa1fe](https://github.com/traumzip/Ounce2NX/commit/5afa1fe)); since
+  EVT180 main is built on 0.1.5, merged whole, and the Zelda profile uses its
+  `gpu_skip` diagnostic, extended to mesh draws, to leave out the plants (EVT183)
+- [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX): the shader compiler's
+  products by negative constants
+  ([7749df3](https://github.com/P4rfa1t/Ounce2NX/commit/7749df3b493be0c4cd6a09cf1158491cd26d917b)),
+  the exit of shaders that return early
+  ([96ed2e9](https://github.com/P4rfa1t/Ounce2NX/commit/96ed2e95316f6f9708768348a3f32314737e07aa)),
+  and the idea behind the quicker reads by GPU address in mesh shaders
+  ([traumzip/Ounce2NX#60](https://github.com/traumzip/Ounce2NX/pull/60))
+- [nmorgowicz](https://github.com/nmorgowicz/Ounce2NX): the same exit fix,
+  in the form used here
+  ([10db3ac](https://github.com/nmorgowicz/Ounce2NX/commit/10db3ac1bfeb4ff52b1fe8b0212e97b827ad6c77))
+- [ad3333m](https://github.com/ad3333m/Ounce2NX): command memory that ends
+  past its pool
+  ([16b96f3](https://github.com/ad3333m/Ounce2NX/commit/16b96f3158c602ce0ab0befd54eb53b219cd1fc3))
+- [WhiteCoreWebUI](https://github.com/WhiteCoreWebUI): Zelda tests on
+  another Switch 1 and findings used here: the check of depth-only mesh
+  shaders, the mesh shaders missing from the pack, packing at a higher
+  priority when memory is short, and the textures left in the Switch 2's
+  byte order when the game fills them without a flush (EVT178)
+  ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)); and
+  memory brought in for a thread that faults inside a preemption-free
+  section, outside the exception, packed memory moved to a file on the
+  SD card, and the runtime's own memory left out of what the game is told
+  (EVT199)
+  ([2e96055](https://github.com/WhiteCoreWebUI/Ounce2NX/commit/2e96055))
+- [robbcocco](https://github.com/robbcocco): the IPC buffers a request in
+  flight keeps from memory passes
+  ([49a13ff](https://github.com/robbcocco/Ounce2NX/commit/49a13ff26f120f213f4c6f9da4fd712e0ca11413))
 - [devkitPro](https://devkitpro.org/), [libnx](https://github.com/switchbrew/libnx),
   deko3d and uam: toolchain, system library and graphics
 - [nxnative](https://github.com/seedds/nxnative): the video decoder
@@ -122,7 +183,11 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
   loaded
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
-  upscaling
+  upscaling, and the edge direction and length formulas of Zelda's resize
+  (EVT165)
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK compiler,
+  Ryujinx's decoder tables and yuzu's instruction list: the encoding of
+  Maxwell's image atomics (EVT165)
 - Timothy Lottes' FXAA 3.11: the anti-aliasing algorithm
 - [borealis](https://github.com/xfangfang/borealis): the settings app and
   desktop app UI
@@ -139,6 +204,11 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
   [python-build-standalone](https://github.com/astral-sh/python-build-standalone),
   the [AppImage runtime](https://github.com/AppImage/type2-runtime) and the
   .NET runtime
+- [arthur-moebios/Ounce2NX](https://github.com/arthur-moebios/Ounce2NX), with
+  its testers and WhiteCoreWebUI, and
+  [kbdfh98uv/Ounce2NX-MKW](https://github.com/kbdfh98uv/Ounce2NX-MKW): the
+  Zelda: Ocarina of Time and Mario Kart World profiles and the runtime work
+  behind them
 
 Licence texts: [docs/licences.md](docs/licences.md).
 
